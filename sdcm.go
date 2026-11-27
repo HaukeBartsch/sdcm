@@ -901,13 +901,19 @@ func processDataset(dataset dicom.Dataset, path string, oOrderPath string, in_fi
 		}
 		// Check if outputPathFileName is still part of the output folder.
 		// This is a security check to prevent writing files outside of the output folder.
+		// The output folder may have been given as a relative path; compare absolute paths
+		// because the global "output" is absolute.
 		outputPathFileName = filepath.Clean(outputPathFileName)
+		absOutputPathFileName, err := filepath.Abs(outputPathFileName)
+		if err != nil {
+			exitGracefully(fmt.Errorf("could not resolve output file path \"%s\" (%s)", outputPathFileName, err))
+		}
 		outputPrefix := output
 		if !strings.HasSuffix(outputPrefix, string(filepath.Separator)) {
 			outputPrefix += string(filepath.Separator)
 		}
-		if outputPathFileName != output && !strings.HasPrefix(outputPathFileName, outputPrefix) {
-			exitGracefully(fmt.Errorf("operation not allowed, output file path \"%s\" would be outside the output folder \"%s\"", outputPathFileName, outputPath))
+		if absOutputPathFileName != output && !strings.HasPrefix(absOutputPathFileName, outputPrefix) {
+			exitGracefully(fmt.Errorf("operation not allowed, output file path \"%s\" would be outside the output folder \"%s\"", absOutputPathFileName, output))
 		}
 	}
 
@@ -1068,9 +1074,38 @@ func walkFunc(path string, info os.FileInfo, err error) error {
 	}
 	in_file := filepath.Join(InputDataPath, path)
 	in_file = filepath.Clean(in_file)
+
+	// Check each path component for symlinks pointing outside the input folder.
+	// This handles directory symlinks that lead to files outside the input tree.
+	relPath := strings.TrimPrefix(in_file, InputDataPath)
+	relPath = strings.TrimPrefix(relPath, string(filepath.Separator))
+	checkPath := InputDataPath
+	for _, component := range strings.Split(relPath, string(filepath.Separator)) {
+		if component == "" {
+			continue
+		}
+		checkPath = filepath.Join(checkPath, component)
+		if info, err := os.Lstat(checkPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			linkTarget, err := os.Readlink(checkPath)
+			if err != nil {
+				exitGracefully(fmt.Errorf("could not read symlink %s: %v", checkPath, err))
+			}
+			if !filepath.IsAbs(linkTarget) {
+				linkTarget = filepath.Clean(filepath.Join(filepath.Dir(checkPath), linkTarget))
+			} else {
+				linkTarget = filepath.Clean(linkTarget)
+			}
+			inputPrefix := InputDataPath
+			if !strings.HasSuffix(inputPrefix, string(filepath.Separator)) {
+				inputPrefix += string(filepath.Separator)
+			}
+			if linkTarget != InputDataPath && !strings.HasPrefix(linkTarget, inputPrefix) {
+				exitGracefully(fmt.Errorf("symlink %s resolves outside input folder %s", checkPath, InputDataPath))
+			}
+		}
+	}
+
 	// check if in_file is still part of the input folder (in resolved path), this is a security check to prevent reading files outside of the input folder
-	// TODO: Now all files need to be located inside the input folder. If a file is a symlink to a file
-	// outside the input folder, we will not be able to read it.
 	inputPrefix := InputDataPath
 	if !strings.HasSuffix(inputPrefix, string(filepath.Separator)) {
 		inputPrefix += string(filepath.Separator)
@@ -1574,7 +1609,12 @@ func main() {
 	// specifies {PatientName} and the patient name is ../../../../tmp, then the output folder will be outside of the output folder.
 	clean_folder_path := filepath.Clean(output + "/" + outputFolderFlag)
 	// is clean_folder_path a subfolder of output?
-	if !strings.HasPrefix(clean_folder_path, output) {
+	// compare with a trailing separator so that "/tmp/bbb2" is not accepted as a subfolder of "/tmp/bbb"
+	outputFolderPrefix := output
+	if !strings.HasSuffix(outputFolderPrefix, string(filepath.Separator)) {
+		outputFolderPrefix += string(filepath.Separator)
+	}
+	if clean_folder_path != output && !strings.HasPrefix(clean_folder_path, outputFolderPrefix) {
 		exitGracefully(fmt.Errorf("operation not allowed, the output folder path \"%s\" (generated using the option -folder/-format) is not a subfolder of the output folder \"%s\", please check your -folder/-format setting", clean_folder_path, output))
 	}
 
