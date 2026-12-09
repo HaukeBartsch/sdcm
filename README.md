@@ -112,7 +112,7 @@ sdcm -method dirs_only \
      <input folder> <output folder>
 ```
 
-If all tags of a folder level have no value or do not exist the folder is named "___". This keeps every folder level aligned with the tags of the template, e.g. "{PatientID}/{SeriesDescription}/{counter}.dcm" will place images without a series description into "<PatientID>/___/".
+If all tags of a folder level have no value or do not exist the folder is named "___". This keeps every folder level aligned with the tags of the template, e.g. "{PatientID}/{SeriesDescription}/{counter}.dcm" will place images without a series description into "<PatientID>/___/". The same applies to file names, an empty file name keeps its extension (e.g. "{ImageComments}.dcm" becomes "___.dcm"). As for any duplicate file name, further files with the same name get a number added ("____001.dcm", "____002.dcm", ...).
 
 The folder option for future runs of sdcm can also be set as an environment variable SDCM_FOLDER_PATH.
 
@@ -240,7 +240,7 @@ DESCRIPTION
                                 {SeriesNumber}_{SeriesDescription}/
                                         {Modality}_{SOPInstanceUID}.dcm
 
-        A folder name that is empty because its tags have no value or do not exist is replaced by '___'.
+        A folder or file name that is empty because its tags have no value or do not exist is replaced by '___'.
 
         Tags can be specified by name or as group,element in hexadecimal notation.
 

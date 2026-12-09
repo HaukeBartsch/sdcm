@@ -17,7 +17,6 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -46,7 +45,7 @@ import (
 	"compress/gzip"
 )
 
-const version string = "0.0.6"
+const version string = "0.1.0"
 
 // The string below will be replaced during build time using
 // -ldflags "-X main.compileDate=`date -u +.%Y%m%d.%H%M%S"`"
@@ -63,12 +62,6 @@ var InputDataPath string
 var startTime time.Time
 var spinner_c int = 0
 var spinner = []string{"⣾ ", "⣽ ", "⣻ ", "⢿ ", "⡿ ", "⣟ ", "⣯ ", "⣷ "}
-var listPatients sync.Map
-var listStudies sync.Map
-var listSeries sync.Map
-var listStructure = make(map[string][]string, 0) // map of SeriesInstanceUIDs of [PatientID, StudyDate, StudyInstanceUID, Modality]
-var modalities = make(map[string]int, 0)
-var listStructureMutex sync.Mutex       // mutex to protect listStructure and modalities
 var output string = ""                  // the output folder, variable is global so we can check if we are still inside
 var archiveWriterInstance archiveWriter // archive writer for archive output (nil when not using archive output)
 
@@ -178,9 +171,6 @@ func valueToStrings(v dicom.Value) []string {
 
 var dicomTags []TagReplacementTupel
 var preserve map[string]bool
-
-// listStructuresChan is a channel to collect patient, study, series and modality information into listStructure
-var listStructuresChan = make(chan []string, 10000)
 
 var fmt_local *message.Printer
 
@@ -293,12 +283,6 @@ var (
 	preserveFlag     string
 )
 
-func UpdateCounter(counters *sync.Map, key string) {
-	val, _ := counters.LoadOrStore(key, new(int64))
-	ptr := val.(*int64)
-	atomic.AddInt64(ptr, 1)
-}
-
 func exitGracefully(err error) {
 	fmt.Fprintf(os.Stderr, "error: %v\n", err)
 	os.Exit(1)
@@ -392,21 +376,30 @@ func populate(keyMap *map[tag.Tag]string, in_file string) {
 const emptyFolderName = "___"
 
 // splitPath splits a relative path into its directory components and the file name (last element).
-// Empty directory components (e.g. from tags without a value) are replaced by emptyFolderName.
-func splitPath(path string) []string {
+// Empty directory components and empty file names (e.g. from tags without a value) are replaced
+// by emptyFolderName, an empty file name keeps its extension ("{SeriesDescription}.dcm" -> "___.dcm").
+// The second return value is the number of replaced components.
+func splitPath(path string) ([]string, int) {
 	parts := strings.Split(filepath.ToSlash(path), "/")
 	var res []string
+	replaced := 0
 	for _, p := range parts[:len(parts)-1] {
 		switch p {
 		case ".":
 			continue
 		case "":
 			res = append(res, emptyFolderName)
+			replaced++
 		default:
 			res = append(res, p)
 		}
 	}
-	return append(res, parts[len(parts)-1])
+	fname := parts[len(parts)-1]
+	if ext := filepath.Ext(fname); strings.TrimSuffix(fname, ext) == "" {
+		fname = emptyFolderName + ext
+		replaced++
+	}
+	return append(res, fname), replaced
 }
 
 func isNum(s string) bool {
@@ -799,15 +792,16 @@ func createArchiveWriter(path string) (archiveWriter, error) {
 // End of archive support helpers
 // ---------------------------------------------------------------------------
 
-func processDataset(dataset dicom.Dataset, path string, oOrderPath string, in_file string) error {
+// inSize is the size of the input file in bytes, it is used for the size per modality statistics.
+func processDataset(dataset dicom.Dataset, path string, oOrderPath string, in_file string, inSize int64) error {
 	// in some special cases we want to skip this DICOM, e.g. DICOMDIR
 	val, err := dataset.FindElementByTag(tag.MediaStorageSOPClassUID)
 	if err == nil {
 		if vs := valueToStrings(val.Value); len(vs) > 0 && vs[0] == "1.2.840.10008.1.3.10" {
 			// skip MediaStorageDirectoryStorage
-			atomic.AddInt32(&counterError, 1)
+			nSkip := countSkip(&skipDICOMDIR)
 			if debugFlag {
-				fmt.Fprintf(os.Stderr, "[%d] ignore DICOMDIR file: \"%s\"\n\n", counterError, path)
+				fmt.Fprintf(os.Stderr, "[%d] ignore DICOMDIR file: \"%s\"\n\n", nSkip, path)
 			}
 			return nil
 		}
@@ -866,9 +860,9 @@ func processDataset(dataset dicom.Dataset, path string, oOrderPath string, in_fi
 				}
 			}
 			if !matched {
-				atomic.AddInt32(&counterError, 1)
+				nSkip := countSkip(&skipFilter)
 				if debugFlag {
-					fmt.Fprintf(os.Stderr, "[%d] ignore file, %s does not match filter: \"%s\"\n\n", counterError, tu.Value, path)
+					fmt.Fprintf(os.Stderr, "[%d] ignore file, %s does not match filter: \"%s\"\n\n", nSkip, tu.Value, path)
 				}
 				return nil
 			}
@@ -877,52 +871,27 @@ func processDataset(dataset dicom.Dataset, path string, oOrderPath string, in_fi
 		pps = strings.ReplaceAll(pps, tu.Value, replacement)
 	}
 
-	// keep track of the patients, studies and series but only if we use verbose mode
+	// keep track of the patients, studies, series, modalities etc. for the live display
+	var fstat fileStat
 	if !quietFlag {
-		UpdateCounter(&listPatients, dicomVals[tag.PatientID][0])
-		UpdateCounter(&listStudies, dicomVals[tag.StudyInstanceUID][0])
-		UpdateCounter(&listSeries, dicomVals[tag.SeriesInstanceUID][0])
-		// TODO: what if the variables do not exist? Does this fail?
-		var PatientIDs []string = dicomVals[tag.PatientID]
-		var PatientID string = ""
-		if len(PatientIDs) > 0 {
-			PatientID = PatientIDs[0]
-		}
-		var StudyDates []string = dicomVals[tag.StudyDate]
-		var StudyDate string = ""
-		if len(StudyDates) > 0 {
-			StudyDate = StudyDates[0]
-		}
-		var StudyInstanceUIDs []string = dicomVals[tag.StudyInstanceUID]
-		var StudyInstanceUID string = ""
-		if len(StudyInstanceUIDs) > 0 {
-			StudyInstanceUID = StudyInstanceUIDs[0]
-		}
-		var SeriesInstanceUIDs []string = dicomVals[tag.SeriesInstanceUID]
-		var SeriesInstanceUID string = ""
-		if len(SeriesInstanceUIDs) > 0 {
-			SeriesInstanceUID = SeriesInstanceUIDs[0]
-		}
-		var Modalities []string = dicomVals[tag.Modality]
-		var Modality string = ""
-		if len(Modalities) > 0 {
-			Modality = Modalities[0]
-		}
-
-		listStructuresChan <- []string{PatientID, StudyDate, StudyInstanceUID, SeriesInstanceUID, Modality}
+		fstat = newFileStat(dataset)
 	}
 
-	pps = strings.Replace(pps, "{counter}", fmt.Sprintf("%06d", counter), -1) // use the global counter
-	pps = strings.Replace(pps, " ", "-", -1)                                  // remove spaces
+	// reserve a unique number for this file, every worker gets a different value for {counter}
+	fileIndex := atomic.AddInt32(&counter, 1) - 1
+	pps = strings.Replace(pps, "{counter}", fmt.Sprintf("%06d", fileIndex), -1)
+	pps = strings.Replace(pps, " ", "-", -1) // remove spaces
 
-	pathPieces := splitPath(pps)
+	pathPieces, emptyParts := splitPath(pps)
+	if emptyParts > 0 {
+		atomic.AddInt32(&emptyTagFiles, 1)
+	}
 	var fname string
 	var outputPath string
 	var outputPathFileName string
 
 	// When writing to an archive, skip filesystem directory creation.
 	// The archive writer handles writing files directly.
-	atomic.AddInt32(&counter, 1)
 	if isArchiveFile(output) {
 		fname = pathPieces[len(pathPieces)-1]
 		outputPath = ""
@@ -950,6 +919,9 @@ func processDataset(dataset dicom.Dataset, path string, oOrderPath string, in_fi
 		_, err = os.Stat(outputPathFileName)
 		var c int = 0
 		for !os.IsNotExist(err) {
+			if c == 0 {
+				atomic.AddInt32(&renamedDuplicates, 1)
+			}
 			c = c + 1 // make filename unique by adding a number
 			fname := fmt.Sprintf("%s_%03d%s", strings.TrimSuffix(fname, filepath.Ext(fname)), c, filepath.Ext(fname))
 			outputPathFileName = fmt.Sprintf("%s/%s", outputPath, fname)
@@ -957,7 +929,7 @@ func processDataset(dataset dicom.Dataset, path string, oOrderPath string, in_fi
 			_, err = os.Stat(outputPathFileName)
 		}
 		if debugFlag && c != 0 {
-			fmt.Fprintf(os.Stderr, "[%d] make file name unique: \"%s\"\n\n", counterError, outputPathFileName)
+			fmt.Fprintf(os.Stderr, "[%d] make file name unique: \"%s\"\n\n", atomic.LoadInt32(&counterError), outputPathFileName)
 		}
 		// Check if outputPathFileName is still part of the output folder.
 		// This is a security check to prevent writing files outside of the output folder.
@@ -1060,6 +1032,10 @@ func processDataset(dataset dicom.Dataset, path string, oOrderPath string, in_fi
 		fmt.Println(err)
 	}
 	atomic.AddInt64(&bytesWritten, bw)
+	if !quietFlag {
+		fstat.Bytes = inSize // input size, bw is 0 for -method link and dirs_only
+		fileStatsChan <- fstat
+	}
 	return err
 }
 
@@ -1077,6 +1053,14 @@ func walkFunc(path string, info os.FileInfo, err error) error {
 	if err != nil {
 		return err
 	}
+
+	// worker activity for the live display
+	atomic.AddInt32(&activeWorkers, 1)
+	workStart := time.Now()
+	defer func() {
+		atomic.AddInt64(&workerBusyNanos, int64(time.Since(workStart)))
+		atomic.AddInt32(&activeWorkers, -1)
+	}()
 
 	// print progress every second at least
 	//spinner_c = int(math.Round(time.Since(startTime).Seconds()))
@@ -1106,10 +1090,10 @@ func walkFunc(path string, info os.FileInfo, err error) error {
 	//  - files with an extension that contains only numbers (files named by UID)
 	if !thoroughFlag && filepath.Ext(path) != "" {
 		if strings.ToLower(filepath.Ext(path)) != ".dcm" && !isNum(filepath.Ext(path)[1:]) && len(filepath.Ext(path)) < 5 {
-			atomic.AddInt32(&counterError, 1)
-			log.Printf("[%d] ignore file due to file extension: \"%s\"\n", counterError, path)
+			nSkip := countSkip(&skipExtension)
+			log.Printf("[%d] ignore file due to file extension: \"%s\"\n", nSkip, path)
 			if debugFlag {
-				fmt.Fprintf(os.Stderr, "[%d] ignore file due to file extension: \"%s\"\n", counterError, path)
+				fmt.Fprintf(os.Stderr, "[%d] ignore file due to file extension: \"%s\"\n", nSkip, path)
 			}
 			return nil // ignore this file
 		}
@@ -1182,14 +1166,14 @@ func walkFunc(path string, info os.FileInfo, err error) error {
 	dataset, err := dicom.ParseFile(in_file, nil, dicom.SkipPixelData())
 
 	if err == nil {
-		if processDataset(dataset, path, oOrderPath, in_file) == nil {
+		if processDataset(dataset, path, oOrderPath, in_file, info.Size()) == nil {
 			return nil
 		}
 	} else {
-		atomic.AddInt32(&counterError, 1)
-		log.Printf("[%d] ignore file, cannot read as DICOM: \"%s\"\n\n", counterError, path)
+		nSkip := countSkip(&skipUnreadable)
+		log.Printf("[%d] ignore file, cannot read as DICOM: \"%s\"\n\n", nSkip, path)
 		if debugFlag {
-			fmt.Fprintf(os.Stderr, "[%d] ignore file, cannot read as DICOM: \"%s\"\n\n", counterError, path)
+			fmt.Fprintf(os.Stderr, "[%d] ignore file, cannot read as DICOM: \"%s\"\n\n", nSkip, path)
 		}
 	}
 
@@ -1238,10 +1222,10 @@ func sort_dicoms(source_paths []string, dest_path string) int32 {
 		}
 	}
 	// storing information in global objects
-	counter = 0 // we are using this to name DICOM files, not possible here!
-	counterError = 0
-	bytesWritten = 0
-	startTime = time.Now()
+	// the live display reads these concurrently, startTime is set in main before the display starts
+	atomic.StoreInt32(&counter, 0)
+	atomic.StoreInt32(&counterError, 0)
+	atomic.StoreInt64(&bytesWritten, 0)
 	//if !quietFlag {
 	//	fmt.Printf("\n")
 	//}
@@ -1271,15 +1255,7 @@ func sort_dicoms(source_paths []string, dest_path string) int32 {
 			}*/
 		}
 	}
-	if !quietFlag {
-		sizeStr := ""
-		if methodFlag != "link" {
-			sizeStr = fmt.Sprintf("[%s]", FormatFileSize(float64(bytesWritten), 1000.0)) // need MB not MiB
-		}
-		fmt.Printf("\033[2Kdone in %s %s\n", time.Since(startTime), sizeStr)
-	}
-
-	return counter
+	return atomic.LoadInt32(&counter)
 }
 
 type SeriesInstanceUIDWithName struct {
@@ -1477,7 +1453,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "\t\t\t{StudyDate}_{StudyTime}/\n")
 		fmt.Fprintf(os.Stderr, "\t\t\t\t{SeriesNumber}_{SeriesDescription}/\n")
 		fmt.Fprintf(os.Stderr, "\t\t\t\t\t{Modality}_{SOPInstanceUID}.dcm\n")
-		fmt.Fprintf(os.Stderr, "\n\tA folder name that is empty because its tags have no value or do not exist is replaced by '___'.\n")
+		fmt.Fprintf(os.Stderr, "\n\tA folder or file name that is empty because its tags have no value or do not exist is replaced by '___'.\n")
 		fmt.Fprintf(os.Stderr, "\n\tTags can be specified by name or as group,element in hexadecimal notation.\n")
 		fmt.Fprintf(os.Stderr, "\n\tExample:\n")
 		fmt.Fprintf(os.Stderr, "\t\t{0010,0020} or {(0010,0020)} is the same as {PatientID}\n")
@@ -1594,13 +1570,6 @@ func main() {
 		quietFlag = true
 	}
 
-	if !quietFlag {
-		// add three tags we need for book keeping
-		dicomTags = append(dicomTags, TagReplacementTupel{Key: tag.PatientID, Value: "{PatientID}", Index: -1})
-		dicomTags = append(dicomTags, TagReplacementTupel{Key: tag.StudyInstanceUID, Value: "{StudyInstanceUID}", Index: -1})
-		dicomTags = append(dicomTags, TagReplacementTupel{Key: tag.SeriesInstanceUID, Value: "{SeriesInstanceUID}", Index: -1})
-	}
-
 	if versionFlag {
 		timeThen := time.Now()
 		setTime := false
@@ -1700,124 +1669,33 @@ func main() {
 	}
 
 	if !quietFlag {
-		fmt.Printf("Parse %v ...\n\n", input)
+		fmt.Printf("Parse %v ...\n", input)
 	}
 
-	// print output every couple of milliseconds
-	done := make(chan bool)
+	// live display, statistics are collected from fileStatsChan and redrawn every 250ms
+	stopDisplay := make(chan struct{})
+	displayFinished := make(chan struct{})
+	collectorFinished := make(chan struct{})
+	startTime = time.Now()
 	if !quietFlag {
-		ticker := time.NewTicker(250 * time.Millisecond)
-		defer ticker.Stop()
-		go func() {
-			for {
-				select {
-				case <-ticker.C:
-					// print progress every second at least
-					spinner_c = int(math.Round(time.Since(startTime).Seconds()))
-					if !quietFlag {
-						numPatients := 0
-						listPatients.Range(func(key, value interface{}) bool {
-							numPatients = numPatients + 1
-							return true
-						})
-						numStudies := 0
-						listStudies.Range(func(key, value interface{}) bool {
-							numStudies = numStudies + 1
-							return true
-						})
-						numSeries := 0
-						listSeries.Range(func(key, value interface{}) bool {
-							numSeries = numSeries + 1
-							return true
-						})
-						sizeStr := ""
-						if methodFlag != "link" {
-							sizeStr = fmt.Sprintf("%s, ", FormatFileSize(float64(bytesWritten), 1024.0))
-						}
-						// go to beginning of line, clear the line and change color, print the spinner and other information
-						fmt_local.Printf("\033[1F\033[2K\033[94;49m%s%d\033[37m [%s%.0f files / s] P %d S %d S %d [S %d]\033[39m\033[49m\n", spinner[(spinner_c)%len(spinner)], counter, sizeStr, (float64(counter))/time.Since(startTime).Seconds(), numPatients, numStudies, numSeries, counterError)
-
-						// compute number of modalities from listStructure
-						var mods []string
-						mo := modalities
-						// use a mutex to protect modalities
-						listStructureMutex.Lock()
-						// we use a dedicated mutex unlick at the end of this section
-						//defer listStructureMutex.Unlock()
-
-						for m := range mo {
-							mods = append(mods, m)
-						}
-						sort.Slice(mods[:], func(i, j int) bool {
-							if mo[mods[i]] == mo[mods[j]] { // concurrent map read and write can happen here
-								// sort by name
-								return mods[i] < mods[j]
-							}
-							return mo[mods[i]] > mo[mods[j]]
-						})
-						// we want to align the output lines for each modality to a unified max length, compute the length max length first
-						var max_length int = 0
-						for i := range mods {
-							m := mods[i]
-							if val, ok := dicomModalityCodes[mods[i]]; ok {
-								m = val
-							}
-							mods_tmp := fmt_local.Sprintf("\033[2K\033[42m %s (%s) %d \033[49m\n", m, mods[i], mo[mods[i]])
-							if len(mods_tmp) > max_length {
-								max_length = len(mods_tmp)
-							}
-						}
-						// fill up to max length
-						for i := range mods {
-							m := mods[i]
-							if val, ok := dicomModalityCodes[mods[i]]; ok {
-								m = val
-							}
-							// to compute the number of missing spaces
-							mods_tmp := fmt_local.Sprintf("\033[2K\033[42m %s (%s) %d \033[49m\n", m, mods[i], mo[mods[i]])
-							// now add the spaces in the middle
-							mods[i] = fmt_local.Sprintf("\033[2K\033[42m %s (%s) %s%d \033[49m\n", m, mods[i], strings.Repeat(" ", max_length-len(mods_tmp)), mo[mods[i]])
-						}
-						listStructureMutex.Unlock()
-
-						if len(mods) > 0 {
-							fmt_local.Printf(" %s", strings.Join(mods, " "))
-							fmt_local.Printf("\033[%dA\033[1G", len(mods))
-						}
-					}
-				case <-done:
-					return
-				}
-			}
-		}()
-	}
-
-	// use a channel listStructuresChan to store global information on the parsed DICOM files
-	if !quietFlag {
-		go func() {
-			for entry := range listStructuresChan {
-				SeriesInstanceUID := entry[3]
-				if _, ok := listStructure[SeriesInstanceUID]; !ok { // assumption is that every series has a unique modality
-					// use a mutex to separate write a read to listStructure and modalities together
-					listStructureMutex.Lock()
-					listStructure[SeriesInstanceUID] = []string{entry[0], entry[1], entry[2], entry[4]}
-					if _, ok := modalities[entry[4]]; !ok {
-						modalities[entry[4]] = 1 // store the modality
-					} else {
-						modalities[entry[4]]++ // increment the count
-					}
-					listStructureMutex.Unlock()
-				}
-			}
-		}()
+		go collectStats(collectorFinished)
+		startLiveDisplay(stopDisplay, displayFinished)
 	}
 
 	// all the work is done here
 	numFiles := sort_dicoms(input, pos_args[len(pos_args)-1])
 
 	if !quietFlag {
-		close(listStructuresChan) // close the channel to signal that we are done
-		done <- true
+		close(fileStatsChan) // no more statistics, wait for the collector and draw the final frame
+		<-collectorFinished
+		close(stopDisplay)
+		<-displayFinished
+
+		sizeStr := ""
+		if methodFlag != "link" {
+			sizeStr = fmt.Sprintf("[%s]", FormatFileSize(float64(bytesWritten), 1000.0)) // need MB not MiB
+		}
+		fmt.Printf("\ndone in %s %s\n", time.Since(startTime), sizeStr)
 	}
 
 	if !quietFlag {

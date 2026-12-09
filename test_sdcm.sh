@@ -876,6 +876,14 @@ test_filter_index() {
     fail "empty folder level not replaced by ___ ($n_empty files at depth 3 in ___)"
   fi
 
+  # an empty file name is named ___ and keeps its extension
+  "$SDCM_BIN" -method link -folder '{PatientID}/{ImageType[5]}.dcm' "$SMALL_DATA" "$BASE_TMP/out30g" >/dev/null 2>&1 || true
+  if [ -n "$(find "$BASE_TMP/out30g" -type l -name '___.dcm' 2>/dev/null)" ] && [ -z "$(find "$BASE_TMP/out30g" -type l -name '.dcm' 2>/dev/null)" ]; then
+    pass "empty file name is named ___.dcm"
+  else
+    fail "empty file name not replaced by ___.dcm"
+  fi
+
   local out rc
   out=$("$SDCM_BIN" -folder '{ImageType[x]==A}/{counter}.dcm' "$SMALL_DATA" "$BASE_TMP/out30d" 2>&1) && rc=0 || rc=$?
   if [ $rc -ne 0 ]; then pass "invalid index exits non-zero"; else fail "invalid index should exit non-zero"; fi

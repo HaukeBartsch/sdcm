@@ -6,6 +6,7 @@ require (
 	github.com/djherbis/times v1.6.0
 	github.com/iafan/cwalk v0.0.0-20210125030640-586a8832a711
 	github.com/suyashkumar/dicom v1.1.0
+	golang.org/x/term v0.36.0
 	golang.org/x/text v0.45.0
 )
 
