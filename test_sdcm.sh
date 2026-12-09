@@ -817,6 +817,87 @@ test_output_zip() {
   fi
 }
 
+# ---- 29. dirs_only with a folder path ending in '/' ------------------------
+test_dirs_only_trailing_slash() {
+  section "29. dirs_only with folder path ending in '/'"
+  local out_dir="$BASE_TMP/out29"
+  local out rc
+  out=$("$SDCM_BIN" -method dirs_only -folder '{PatientID}/{Modality}_{SeriesNumber}/' "$SMALL_DATA" "$out_dir" 2>&1) && rc=0 || rc=$?
+  if [ $rc -eq 0 ]; then
+    local dir_count file_count
+    dir_count=$(find "$out_dir" -mindepth 2 -type d | wc -l | tr -d " ")
+    file_count=$(find "$out_dir" -type f -o -type l | wc -l)
+    if [ "$dir_count" -gt 0 ] && [ "$file_count" -eq 0 ]; then
+      pass "dirs_only without file name created $dir_count series directories and no files"
+    else
+      fail "dirs_only without file name: $dir_count series directories, $file_count files"
+    fi
+  else
+    fail "dirs_only without file name failed (rc=$rc): $out"
+  fi
+
+  out=$("$SDCM_BIN" -method copy -folder '{PatientID}/' "$SMALL_DATA" "$BASE_TMP/out29b" 2>&1) && rc=0 || rc=$?
+  if [ $rc -ne 0 ]; then
+    pass "copy with folder path ending in '/' exits non-zero"
+  else
+    fail "copy with folder path ending in '/' should exit non-zero"
+  fi
+}
+
+# ---- 30. filter with and without index ------------------------------------
+# ImageType value 1 is ORIGINAL/DERIVED, value 2 is PRIMARY/SECONDARY (DICOM PS3.3 C.7.6.1.1.2)
+test_filter_index() {
+  section "30. filter with and without index"
+  local n_any n_idx0 n_idx1
+  "$SDCM_BIN" -method link -folder '{ImageType==^PRIMARY$}/{SOPInstanceUID}.dcm' "$SMALL_DATA" "$BASE_TMP/out30a" >/dev/null 2>&1 || true
+  "$SDCM_BIN" -method link -folder '{ImageType[0]==^PRIMARY$}/{SOPInstanceUID}.dcm' "$SMALL_DATA" "$BASE_TMP/out30b" >/dev/null 2>&1 || true
+  "$SDCM_BIN" -method link -folder '{ImageType[1]==^PRIMARY$}/{SOPInstanceUID}.dcm' "$SMALL_DATA" "$BASE_TMP/out30c" >/dev/null 2>&1 || true
+  n_any=$(find "$BASE_TMP/out30a" -type l 2>/dev/null | wc -l | tr -d ' ')
+  n_idx0=$(find "$BASE_TMP/out30b" -type l 2>/dev/null | wc -l | tr -d ' ')
+  n_idx1=$(find "$BASE_TMP/out30c" -type l 2>/dev/null | wc -l | tr -d ' ')
+  if [ "$n_any" -gt 0 ] && [ "$n_idx0" -eq 0 ] && [ "$n_any" -eq "$n_idx1" ]; then
+    pass "any-field filter matches $n_any files, [0] matches $n_idx0, [1] matches $n_idx1"
+  else
+    fail "unexpected filter counts: any=$n_any [0]=$n_idx0 [1]=$n_idx1"
+  fi
+  if ls "$BASE_TMP/out30c" | grep -qx 'PRIMARY'; then
+    pass "indexed filter placeholder is replaced by the selected value"
+  else
+    fail "indexed filter placeholder not replaced: $(ls "$BASE_TMP/out30c" | head -3)"
+  fi
+
+  # an empty folder level (index beyond the number of values) is named ___
+  "$SDCM_BIN" -method link -folder '{PatientID}/{ImageType[5]}/{SOPInstanceUID}.dcm' "$SMALL_DATA" "$BASE_TMP/out30f" >/dev/null 2>&1 || true
+  local n_empty
+  n_empty=$(find "$BASE_TMP/out30f" -mindepth 3 -maxdepth 3 -type l -path '*/___/*' 2>/dev/null | wc -l | tr -d ' ')
+  if [ "$n_empty" -gt 0 ] && [ "$n_empty" -eq "$(find "$BASE_TMP/out30f" -type l | wc -l | tr -d ' ')" ]; then
+    pass "empty folder level is named ___ and keeps the folder depth ($n_empty files)"
+  else
+    fail "empty folder level not replaced by ___ ($n_empty files at depth 3 in ___)"
+  fi
+
+  local out rc
+  out=$("$SDCM_BIN" -folder '{ImageType[x]==A}/{counter}.dcm' "$SMALL_DATA" "$BASE_TMP/out30d" 2>&1) && rc=0 || rc=$?
+  if [ $rc -ne 0 ]; then pass "invalid index exits non-zero"; else fail "invalid index should exit non-zero"; fi
+  out=$("$SDCM_BIN" -folder '{Modality==(}/{counter}.dcm' "$SMALL_DATA" "$BASE_TMP/out30e" 2>&1) && rc=0 || rc=$?
+  if [ $rc -ne 0 ]; then pass "invalid regular expression exits non-zero"; else fail "invalid regular expression should exit non-zero"; fi
+}
+
+# ---- 31. tags as group,element --------------------------------------------
+test_group_element() {
+  section "31. tags as group,element"
+  "$SDCM_BIN" -method link -folder '{PatientID}/{Modality}_{SeriesNumber}/{ImageType[1]}_{SOPInstanceUID}.dcm' "$SMALL_DATA" "$BASE_TMP/out31a" >/dev/null 2>&1 || true
+  "$SDCM_BIN" -method link -folder '{0010,0020}/{(0008,0060)}_{0020,0011}/{0008,0008[1]}_{0008,0018}.dcm' "$SMALL_DATA" "$BASE_TMP/out31b" >/dev/null 2>&1 || true
+  local a b
+  a=$(cd "$BASE_TMP/out31a" 2>/dev/null && find . -type l | sort)
+  b=$(cd "$BASE_TMP/out31b" 2>/dev/null && find . -type l | sort)
+  if [ -n "$a" ] && [ "$a" = "$b" ]; then
+    pass "group,element tags produce the same tree as named tags ($(echo "$a" | wc -l | tr -d ' ') files)"
+  else
+    fail "group,element tree differs from named tag tree"
+  fi
+}
+
 # =============================================================================
 # MAIN
 # =============================================================================
@@ -855,6 +936,9 @@ test_multi_input
 test_env_folder
 test_logfile
 test_output_zip
+test_dirs_only_trailing_slash
+test_filter_index
+test_group_element
 
 # ---- full tests (optional) ------------------------------------------------
 if [ "$RUN_FULL" = "full" ]; then

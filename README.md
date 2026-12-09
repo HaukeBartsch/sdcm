@@ -104,13 +104,15 @@ sdcm -method link \
      <input folder> <output folder>
 ```
 
-Only create folders (-method dirs_only) and only a single level with series descriptions:
+Only create folders (-method dirs_only) and only a single level with series descriptions. No files are written in this mode, so the path can end with a '/' instead of a file name:
 
 ```bash
 sdcm -method dirs_only \
-     -format "{SeriesDescription}/{counter}.dcm" \
+     -format "{SeriesDescription}/" \
      <input folder> <output folder>
 ```
+
+If all tags of a folder level have no value or do not exist the folder is named "___". This keeps every folder level aligned with the tags of the template, e.g. "{PatientID}/{SeriesDescription}/{counter}.dcm" will place images without a series description into "<PatientID>/___/".
 
 The folder option for future runs of sdcm can also be set as an environment variable SDCM_FOLDER_PATH.
 
@@ -137,6 +139,25 @@ Store a folder path in an external text file. Such a file can be used on the com
 ### Filter for specific files
 
 By specifying a regular expression for a DICOM tag you can restrict the output to matching files only. For example "{Modality==MR}" will restrict the output to files with the modality tag "MR".
+
+For tags with several values (like ImageType) the filter is tested against all values. A file is kept if any of the values match. Add an index to test a single value only:
+
+```bash
+# keep files with AXIAL anywhere in ImageType
+sdcm -folder "{PatientID}/{ImageType==AXIAL}/{counter}.dcm" <input folder> <output folder>
+# keep files with AXIAL as the third value of ImageType
+sdcm -folder "{PatientID}/{ImageType[2]==AXIAL}/{counter}.dcm" <input folder> <output folder>
+```
+
+The regular expression is not anchored, use "^" and "$" to match a complete value (e.g. "{Modality==^MR$}").
+
+### Tags by group and element
+
+Tags can also be specified by their group and element numbers (hexadecimal). This works for private tags as well. Index and filter notation can be combined with it:
+
+```bash
+sdcm -folder "{0010,0020}/{(0008,0060)}_{0020,0011}/{0008,0008[2]==AXIAL}_{counter}.dcm" <input folder> <output folder>
+```
 
 
 ### Install on MacOS
@@ -219,16 +240,32 @@ DESCRIPTION
                                 {SeriesNumber}_{SeriesDescription}/
                                         {Modality}_{SOPInstanceUID}.dcm
 
-        To filter for specific DICOM files add a regular expression to the DICOM tag after '=='.
+        A folder name that is empty because its tags have no value or do not exist is replaced by '___'.
+
+        Tags can be specified by name or as group,element in hexadecimal notation.
 
         Example:
-                {Modality==(MR|CT)}
+                {0010,0020} or {(0010,0020)} is the same as {PatientID}
 
         If a tag value consists of a list, all list elements are concatenated with underscores.
         Address individual fields with a bracket notation (<tag>[<index>]).
 
         Example:
                 {PixelSpacing[0]}_{PixelSpacing[1]}
+
+        To filter for specific DICOM files add a regular expression to the DICOM tag after '=='.
+        Without an index the file is kept if any field of the tag matches, with an index
+        only the selected field is tested.
+
+        Example:
+                {Modality==(MR|CT)}
+                {ImageType==AXIAL}
+                {ImageType[2]==AXIAL}
+
+        With '-method dirs_only' the path may end with a '/' instead of a file name.
+
+        Example:
+                sdcm -method dirs_only -folder "{PatientID}/{SeriesDescription}/" (input folder) (output folder)
 
 ARCHIVE SUPPORT
         Input and output paths ending with a recognized archive extension
@@ -259,7 +296,7 @@ OPTIONS
         same as -folder
          (default {PatientID}_{PatientName}/{StudyDate}_{StudyTime}/{SeriesNumber}_{SeriesDescription}/{Modality}_{SOPInstanceUID}.dcm)
   -method
-        create either symbolic links (faster) or copy files. If dirs_only is used no files are created [copy|link|dirs_only]. Warning: You need to specify a dummy filename like {counter}.dcm with dirs_only (default copy)
+        create either symbolic links (faster) or copy files. If dirs_only is used no files are created [copy|link|dirs_only]. With dirs_only the folder path may end with a '/' instead of a file name (default copy)
   -preserve
         preserves the timestamp if called with '-preserve timestamp'. This option only works together with '-method copy'
   -quiet

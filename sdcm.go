@@ -72,18 +72,112 @@ var listStructureMutex sync.Mutex       // mutex to protect listStructure and mo
 var output string = ""                  // the output folder, variable is global so we can check if we are still inside
 var archiveWriterInstance archiveWriter // archive writer for archive output (nil when not using archive output)
 
-// TagReplacementTupel is a struct to hold a tag and its replacement string
+// TagReplacementTupel holds one parsed placeholder of the -folder template, for example
+// "{PatientID}", "{PixelSpacing[0]}", "{ImageType[2]==AXIAL}" or "{0010,0020}".
 type TagReplacementTupel struct {
-	Key   tag.Tag
-	Value string
+	Key    tag.Tag        // the DICOM tag referenced by the placeholder
+	Value  string         // the full placeholder text including the curly braces
+	Index  int            // index into a multi-valued tag, -1 if no index was given
+	Filter *regexp.Regexp // regular expression the value has to match, nil if no filter was given
+}
+
+// errUnknownTag is returned if a placeholder names a tag that is not in the DICOM dictionary
+var errUnknownTag = errors.New("unknown DICOM tag")
+
+// groupElementRegex matches tags given as group,element in hex, optionally in parentheses: 0010,0020 or (0010,0020)
+var groupElementRegex = regexp.MustCompile(`^\(?([0-9A-Fa-f]{4}),([0-9A-Fa-f]{4})\)?$`)
+
+// parseTagName resolves a DICOM tag given either by keyword (PatientID) or as group,element (0010,0020).
+func parseTagName(name string) (tag.Tag, error) {
+	if m := groupElementRegex.FindStringSubmatch(name); m != nil {
+		g, _ := strconv.ParseUint(m[1], 16, 16)
+		e, _ := strconv.ParseUint(m[2], 16, 16)
+		return tag.Tag{Group: uint16(g), Element: uint16(e)}, nil
+	}
+	info, err := tag.FindByKeyword(name)
+	if err != nil {
+		return tag.Tag{}, fmt.Errorf("%w: %s", errUnknownTag, name)
+	}
+	return info.Tag, nil
+}
+
+// parsePlaceholder parses a placeholder like "{ImageType[2]==AXIAL}" into its parts.
+// Syntax: {<tag>[<index>]==<regexp>} where <tag> is a keyword or group,element and
+// both the index and the filter are optional.
+func parsePlaceholder(placeholder string) (TagReplacementTupel, error) {
+	tu := TagReplacementTupel{Value: placeholder, Index: -1}
+	e := placeholder[1 : len(placeholder)-1]
+
+	// split off a filter, '==' is documented, a single '=' is accepted as well
+	name, filter, found := strings.Cut(e, "==")
+	if !found {
+		name, filter, found = strings.Cut(e, "=")
+	}
+	if found {
+		re, err := regexp.Compile(filter)
+		if err != nil {
+			return tu, fmt.Errorf("invalid regular expression \"%s\" in %s (%s)", filter, placeholder, err)
+		}
+		tu.Filter = re
+	}
+
+	// split off an index
+	if before, after, ok := strings.Cut(name, "["); ok {
+		indexStr, rest, ok := strings.Cut(after, "]")
+		if !ok || rest != "" {
+			return tu, fmt.Errorf("invalid index notation in %s, expected <tag>[<index>]", placeholder)
+		}
+		index, err := strconv.Atoi(strings.TrimSpace(indexStr))
+		if err != nil || index < 0 {
+			return tu, fmt.Errorf("cannot convert index \"%s\" to a non-negative integer in %s", indexStr, placeholder)
+		}
+		tu.Index = index
+		name = before
+	}
+
+	t, err := parseTagName(strings.TrimSpace(name))
+	if err != nil {
+		return tu, err
+	}
+	tu.Key = t
+	return tu, nil
+}
+
+// valueToStrings converts a DICOM element value into a list of strings. Non-string values
+// (integers, floats, raw bytes) are converted as well, sequences and pixel data return nil.
+func valueToStrings(v dicom.Value) []string {
+	switch v.ValueType() {
+	case dicom.Strings:
+		return dicom.MustGetStrings(v)
+	case dicom.Ints:
+		ints := dicom.MustGetInts(v)
+		res := make([]string, len(ints))
+		for i, n := range ints {
+			res[i] = strconv.Itoa(n)
+		}
+		return res
+	case dicom.Floats:
+		floats := dicom.MustGetFloats(v)
+		res := make([]string, len(floats))
+		for i, f := range floats {
+			res[i] = strconv.FormatFloat(f, 'g', -1, 64)
+		}
+		return res
+	case dicom.Bytes:
+		// e.g. private tags read with implicit VR, keep only printable characters
+		s := strings.Map(func(r rune) rune {
+			if r < 32 || r == 127 {
+				return -1
+			}
+			return r
+		}, string(dicom.MustGetBytes(v)))
+		return strings.Split(strings.TrimSpace(s), "\\")
+	}
+	return nil
 }
 
 var dicomTags []TagReplacementTupel
 var preserve map[string]bool
-
-// regexCache holds pre-compiled regular expressions keyed by their pattern string.
-// The sync.Map is used because the hot loop runs in concurrent goroutines.
-var regexCache sync.Map
 
 // listStructuresChan is a channel to collect patient, study, series and modality information into listStructure
 var listStructuresChan = make(chan []string, 10000)
@@ -216,19 +310,6 @@ func check(e error) {
 	}
 }
 
-// getCachedRegexp returns a pre-compiled *regexp.Regexp from a global cache,
-// compiling and caching it on first use.  All callers in the hot path
-// (processDataset) benefit from this because the same filter regex is
-// re-evaluated for every file.
-func getCachedRegexp(pattern string) *regexp.Regexp {
-	if cached, ok := regexCache.Load(pattern); ok {
-		return cached.(*regexp.Regexp)
-	}
-	re := regexp.MustCompile(pattern)
-	regexCache.Store(pattern, re)
-	return re
-}
-
 var nonAlphanumericRegex = regexp.MustCompile(`[^a-zA-Z0-9 ]+`)
 
 func clearString(str string) string {
@@ -306,12 +387,26 @@ func populate(keyMap *map[tag.Tag]string, in_file string) {
 	}
 }
 
+// emptyFolderName replaces directory names that are empty because their tags have no value or do not exist.
+// This keeps each folder level aligned with the DICOM values of the -folder template.
+const emptyFolderName = "___"
+
+// splitPath splits a relative path into its directory components and the file name (last element).
+// Empty directory components (e.g. from tags without a value) are replaced by emptyFolderName.
 func splitPath(path string) []string {
-	dir, last := filepath.Split(path)
-	if dir == "" {
-		return []string{last}
+	parts := strings.Split(filepath.ToSlash(path), "/")
+	var res []string
+	for _, p := range parts[:len(parts)-1] {
+		switch p {
+		case ".":
+			continue
+		case "":
+			res = append(res, emptyFolderName)
+		default:
+			res = append(res, p)
+		}
 	}
-	return append(splitPath(filepath.Clean(dir)), last)
+	return append(res, parts[len(parts)-1])
 }
 
 func isNum(s string) bool {
@@ -708,8 +803,7 @@ func processDataset(dataset dicom.Dataset, path string, oOrderPath string, in_fi
 	// in some special cases we want to skip this DICOM, e.g. DICOMDIR
 	val, err := dataset.FindElementByTag(tag.MediaStorageSOPClassUID)
 	if err == nil {
-		var vs string = dicom.MustGetStrings(val.Value)[0]
-		if vs == "1.2.840.10008.1.3.10" {
+		if vs := valueToStrings(val.Value); len(vs) > 0 && vs[0] == "1.2.840.10008.1.3.10" {
 			// skip MediaStorageDirectoryStorage
 			atomic.AddInt32(&counterError, 1)
 			if debugFlag {
@@ -724,97 +818,63 @@ func processDataset(dataset dicom.Dataset, path string, oOrderPath string, in_fi
 	dicomVals := make(map[tag.Tag][]string, 0)
 	for index := range dicomTags {
 		key := dicomTags[index].Key
-		val, err = dataset.FindElementByTag(key)
-		if err == nil {
-			// this will only return the first value, for PixelSpacing for example that is not sufficient, we should change this to return an array of strings instead
-			var vs []string = dicom.MustGetStrings(val.Value)
-			dicomVals[key] = make([]string, len(vs))
-			for i, s := range vs {
-				dicomVals[key][i] = sanitizeFilenameReplacer.Replace(s)
+		if _, ok := dicomVals[key]; ok {
+			continue // same tag referenced more than once
+		}
+		dicomVals[key] = []string{""} // use an empty string if the tag does not exist or has no value
+		if val, err := dataset.FindElementByTag(key); err == nil {
+			vs := valueToStrings(val.Value)
+			if len(vs) > 0 {
+				dicomVals[key] = make([]string, len(vs))
+				for i, s := range vs {
+					dicomVals[key][i] = sanitizeFilenameReplacer.Replace(s)
+				}
 			}
-			// we should check if vs is a safe string for a directory name
-		} else {
-			dicomVals[key] = []string{""} // return an empty string ""
 		}
 	}
-
-	//printMem()
-
-	// if we filter we might not like this file
-	var skipThisFile bool = false
 
 	// now create the folder structure based on outputFolderFlag, treat the last entry as filename
 	pps := outputFolderFlag
-	for t := range dicomVals {
-		// if we have a dicomTags[t] that contains an "==" we need to filter, only allow matching entries
-		// TODO: could be done faster if we cache the regular expressions for each tag they are needed
+	for _, tu := range dicomTags {
+		values := dicomVals[tu.Key]
 
-		// each time a value indexed by a tag.Tag appears in dicomTags, replace it in the path
-		for index := range dicomTags {
-			if dicomTags[index].Key != t {
-				continue
+		// select the value: a single field if an index is given, otherwise all fields
+		var replacement string
+		if tu.Index >= 0 {
+			if tu.Index < len(values) {
+				replacement = values[tu.Index]
 			}
-			var stringToReplace string = dicomTags[index].Value
-
-			if strings.Contains(stringToReplace, "==") {
-				r := strings.Split(stringToReplace, "==")[1]
-				r = strings.TrimSuffix(r, "}")
-				re := getCachedRegexp(r)
-				if !(re.MatchString(dicomVals[t][0])) { // TODO: we cannot use == and [1] at the same time here
-					skipThisFile = true
-					break
-				}
-			} else if strings.Contains(stringToReplace, "=") {
-				r := strings.Split(stringToReplace, "=")[1]
-				r = strings.TrimSuffix(r, "}")
-				re := getCachedRegexp(r)
-				if !(re.MatchString(dicomVals[t][0])) {
-					skipThisFile = true
-					break
-				}
-			} else if strings.Contains(stringToReplace, "[") {
-				// we need to extract an array index
-				e := strings.Split(stringToReplace, "[")[0]
-				if e == "" {
-					// error out here, empty path will not be created
-					exitGracefully(fmt.Errorf("cannot create empty directory path with dirs_only option, please check your -folder/-format option"))
-				}
-				indexStr := strings.Split(strings.Split(stringToReplace, "[")[1], "]")[0]
-				// there may be spaces before the numeric value
-				indexStr = strings.TrimSpace(indexStr)
-				index, err := strconv.Atoi(indexStr)
-				if err != nil {
-					exitGracefully(fmt.Errorf("cannot convert array index %s to integer for tag %v", indexStr, t))
-				}
-				var dvs = dicomVals[t]
-				var dv string = ""
-				if index < len(dvs) {
-					dv = dvs[index]
-				}
-				pps = strings.Replace(pps, stringToReplace, dv, -1)
-				continue
-			}
-
+			values = []string{replacement}
+		} else {
+			replacement = strings.Join(values, "_")
 			// TODO: this special treatment of numeric values should be extended to all variables.
 			// For example something like this could work: {PixelSpacing[0]%.3f}
-			if t == tag.SeriesNumber {
-				sn, err := strconv.Atoi(dicomVals[tag.SeriesNumber][0])
-				if err == nil {
-					pps = strings.ReplaceAll(pps, "{SeriesNumber}", fmt.Sprintf("%03d", sn))
-				} else {
-					pps = strings.ReplaceAll(pps, "{SeriesNumber}", dicomVals[tag.SeriesNumber][0])
+			if tu.Key == tag.SeriesNumber {
+				if sn, err := strconv.Atoi(values[0]); err == nil {
+					replacement = fmt.Sprintf("%03d", sn)
 				}
-			} else {
-				pps = strings.ReplaceAll(pps, stringToReplace, strings.Join(dicomVals[t], "_"))
 			}
 		}
-	}
-	if skipThisFile {
-		atomic.AddInt32(&counterError, 1)
-		if debugFlag {
-			fmt.Fprintf(os.Stderr, "[%d] ignore file, cannot read as DICOM: \"%s\"\n\n", counterError, path)
+
+		// filter: with an index the selected field has to match, without an index any field may match
+		if tu.Filter != nil {
+			matched := false
+			for _, v := range values {
+				if tu.Filter.MatchString(v) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				atomic.AddInt32(&counterError, 1)
+				if debugFlag {
+					fmt.Fprintf(os.Stderr, "[%d] ignore file, %s does not match filter: \"%s\"\n\n", counterError, tu.Value, path)
+				}
+				return nil
+			}
 		}
-		return nil
+
+		pps = strings.ReplaceAll(pps, tu.Value, replacement)
 	}
 
 	// keep track of the patients, studies and series but only if we use verbose mode
@@ -1417,13 +1477,24 @@ func main() {
 		fmt.Fprintf(os.Stderr, "\t\t\t{StudyDate}_{StudyTime}/\n")
 		fmt.Fprintf(os.Stderr, "\t\t\t\t{SeriesNumber}_{SeriesDescription}/\n")
 		fmt.Fprintf(os.Stderr, "\t\t\t\t\t{Modality}_{SOPInstanceUID}.dcm\n")
-		fmt.Fprintf(os.Stderr, "\n\tTo filter for specific DICOM files add a regular expression to the DICOM tag after '=='.\n")
+		fmt.Fprintf(os.Stderr, "\n\tA folder name that is empty because its tags have no value or do not exist is replaced by '___'.\n")
+		fmt.Fprintf(os.Stderr, "\n\tTags can be specified by name or as group,element in hexadecimal notation.\n")
 		fmt.Fprintf(os.Stderr, "\n\tExample:\n")
-		fmt.Fprintf(os.Stderr, "\t\t{Modality==(MR|CT)}\n")
+		fmt.Fprintf(os.Stderr, "\t\t{0010,0020} or {(0010,0020)} is the same as {PatientID}\n")
 		fmt.Fprintf(os.Stderr, "\n\tIf a tag value consists of a list, all list elements are concatenated with underscores.")
 		fmt.Fprintf(os.Stderr, "\n\tAddress individual fields with a bracket notation (<tag>[<index>]).\n")
 		fmt.Fprintf(os.Stderr, "\n\tExample:\n")
 		fmt.Fprintf(os.Stderr, "\t\t{PixelSpacing[0]}_{PixelSpacing[1]}\n")
+		fmt.Fprintf(os.Stderr, "\n\tTo filter for specific DICOM files add a regular expression to the DICOM tag after '=='.\n")
+		fmt.Fprintf(os.Stderr, "\tWithout an index the file is kept if any field of the tag matches, with an index\n")
+		fmt.Fprintf(os.Stderr, "\tonly the selected field is tested.\n")
+		fmt.Fprintf(os.Stderr, "\n\tExample:\n")
+		fmt.Fprintf(os.Stderr, "\t\t{Modality==(MR|CT)}\n")
+		fmt.Fprintf(os.Stderr, "\t\t{ImageType==AXIAL}\n")
+		fmt.Fprintf(os.Stderr, "\t\t{ImageType[2]==AXIAL}\n")
+		fmt.Fprintf(os.Stderr, "\n\tWith '-method dirs_only' the path may end with a '/' instead of a file name.\n")
+		fmt.Fprintf(os.Stderr, "\n\tExample:\n")
+		fmt.Fprintf(os.Stderr, "\t\tsdcm -method dirs_only -folder \"{PatientID}/{SeriesDescription}/\" (input folder) (output folder)\n")
 
 		fmt.Fprintf(os.Stderr, "\n\033[1mARCHIVE SUPPORT\033[0m\n\tInput and output paths ending with a recognized archive extension\n")
 		fmt.Fprintf(os.Stderr, "\tare handled automatically. Supported formats:\n\n")
@@ -1457,7 +1528,7 @@ func main() {
 	}
 
 	flag.IntVar(&num_workers, "cpus", int(runtime.GOMAXPROCS(0)), "number of worker threads used for processing")
-	flag.StringVar(&methodFlag, "method", "copy", "create either symbolic links (faster) or copy files. If dirs_only is used no files are created [copy|link|dirs_only]. Warning: You need to specify a dummy filename like {counter}.dcm with dirs_only")
+	flag.StringVar(&methodFlag, "method", "copy", "create either symbolic links (faster) or copy files. If dirs_only is used no files are created [copy|link|dirs_only]. With dirs_only the folder path may end with a '/' instead of a file name")
 	defaultFolderFormat := "{PatientID}_{PatientName}/{StudyDate}_{StudyTime}/{SeriesNumber}_{SeriesDescription}/{Modality}_{SOPInstanceUID}.dcm"
 	flag.StringVar(&outputFolderFlag, "folder", defaultFolderFormat, "specify the requested output folder path\n")
 	flag.StringVar(&outputFormatFlag, "format", defaultFolderFormat, "same as -folder\n")
@@ -1484,38 +1555,35 @@ func main() {
 	// allow the outputFolderFlag to point to a file instead
 	outputFolderFlag = translateStringOrFile(outputFolderFlag)
 
+	// in dirs_only mode no files are written, a template that ends with a '/' does not need a file name
+	if strings.HasSuffix(outputFolderFlag, "/") {
+		if methodFlag == "dirs_only" {
+			outputFolderFlag += "{counter}.dcm"
+		} else {
+			exitGracefully(fmt.Errorf("the -folder/-format path \"%s\" ends with '/', a file name is required unless -method dirs_only is used", outputFolderFlag))
+		}
+	}
+
 	// try to extract the tags requested in the outputFolderFlag
 	dicomTags = []TagReplacementTupel{}
 	re := regexp.MustCompile(`{[^{}]*}`)
 	matches := re.FindAllString(outputFolderFlag, -1)
 	for a := range matches {
-		e := matches[a][1 : len(matches[a])-1]
 		// we could be counter here, ignore and add later
-		if e == "counter" {
+		if matches[a] == "{counter}" {
 			continue
 		}
-		// feature: if we find an == sign we use a regexp to filter, for now just extract the first part
-		if strings.Contains(e, "==") {
-			e = strings.Split(e, "==")[0]
-		} else if strings.Contains(e, "=") {
-			e = strings.Split(e, "=")[0]
-		} else if strings.Contains(e, "[") {
-			// for arrays we ignore everything after this first bracket, further down we need to deliver the index value
-			// this will not work, the same tag will appear several times with different indices, but it will be saved only once in dicomTags as it matches the same tag
-			e = strings.Split(e, "[")[0]
-		}
-
-		// TODO: we should allow tags specified by group and element as well
-		// e.g. {0010,0020} for PatientID
-		if t, err := tag.FindByName(e); err == nil {
-			var tu TagReplacementTupel = TagReplacementTupel{Key: t.Tag, Value: matches[a]}
-			// do we need to check that the same pair is not already in dicomTags?
-			// could use slices.ContainsFunc here
-			dicomTags = append(dicomTags, tu)
-		} else {
+		// placeholders: {<tag>}, {<tag>[<index>]}, {<tag>==<regexp>}, {<tag>[<index>]==<regexp>}
+		// where <tag> is a keyword (PatientID) or group,element (0010,0020)
+		tu, err := parsePlaceholder(matches[a])
+		if errors.Is(err, errUnknownTag) {
 			log.Printf("Warning, unknown DICOM tag with name \"%s\", cannot be used as a path variable, (%s)\n", matches[a], err)
 			fmt.Fprintf(os.Stderr, "Warning, unknown DICOM tag with name \"%s\", cannot be used as a path variable, (%s)\n", matches[a], err)
+			continue
+		} else if err != nil {
+			exitGracefully(err)
 		}
+		dicomTags = append(dicomTags, tu)
 	}
 
 	if debugFlag {
@@ -1528,9 +1596,9 @@ func main() {
 
 	if !quietFlag {
 		// add three tags we need for book keeping
-		dicomTags = append(dicomTags, TagReplacementTupel{Key: tag.PatientID, Value: "{PatientID}"})
-		dicomTags = append(dicomTags, TagReplacementTupel{Key: tag.StudyInstanceUID, Value: "{StudyInstanceUID}"})
-		dicomTags = append(dicomTags, TagReplacementTupel{Key: tag.SeriesInstanceUID, Value: "{SeriesInstanceUID}"})
+		dicomTags = append(dicomTags, TagReplacementTupel{Key: tag.PatientID, Value: "{PatientID}", Index: -1})
+		dicomTags = append(dicomTags, TagReplacementTupel{Key: tag.StudyInstanceUID, Value: "{StudyInstanceUID}", Index: -1})
+		dicomTags = append(dicomTags, TagReplacementTupel{Key: tag.SeriesInstanceUID, Value: "{SeriesInstanceUID}", Index: -1})
 	}
 
 	if versionFlag {
