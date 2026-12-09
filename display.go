@@ -34,6 +34,8 @@ var (
 	skipUnreadable    int32 // files that could not be parsed as DICOM
 	skipDICOMDIR      int32 // DICOMDIR files
 	skipFilter        int32 // files removed by a {Tag==regexp} filter
+	skipOutside       int32 // files reached through a symlink that points outside the input folder
+	skipBrokenLink    int32 // symlinks whose target does not exist
 	renamedDuplicates int32 // output file name existed already and got a _001 suffix
 	emptyTagFiles     int32 // output path contained an empty tag value that was replaced by ___
 	activeWorkers     int32 // number of workers currently processing a file
@@ -67,6 +69,15 @@ type fileStat struct {
 	Bytes             int64     // size of the input file
 	PixelSpacing      []float64 // in-plane pixel size in mm (row, column)
 	SliceThickness    []float64 // slice thickness in mm
+	BodyPartExamined  string
+	TrialTags         []trialTag // elements of group 0x0012 (clinical trial and de-identification)
+}
+
+// trialTag is one element of group 0x0012 found in a file.
+type trialTag struct {
+	Element  uint16
+	Value    string
+	Sequence bool
 }
 
 // fileStatsChan transports fileStat entries from the workers to the collector
@@ -89,24 +100,32 @@ type scanStats struct {
 	mu             sync.Mutex
 	patients       map[string]struct{}
 	studies        map[string]struct{}
-	seriesFiles    map[string]int        // number of files per series
-	seriesModality map[string]string     // modality of the first file of a series
-	modSeries      map[string]int        // number of series per modality
-	devName        map[string]string     // display name per device key (first spelling seen)
-	devSeries      map[string]int        // number of series per device
-	devFiles       map[string]int        // number of files per device
-	modFiles       map[string]int        // number of files per modality
-	modBytes       map[string]int64      // input bytes per modality
-	modPixel       map[string]*valueStat // pixel size per modality
-	modSlice       map[string]*valueStat // slice thickness per modality
-	sizeBuckets    []int                 // number of series per seriesSizeBuckets bin
-	studyDates     dateHist              // StudyDate per study
-	ages           map[int]int           // studies per patient age in years at the time of the study
-	ageMissing     int                   // studies without PatientAge and without both dates
-	ageOdd         int                   // studies with an age above maxAge or below 0
-	sex            map[string]int        // patients per PatientSex (M, F, O, "" unknown)
-	pregnancy      map[string]int        // studies per PregnancyStatus (1-4, "" not recorded)
+	seriesFiles    map[string]int                 // number of files per series
+	seriesModality map[string]string              // modality of the first file of a series
+	modSeries      map[string]int                 // number of series per modality
+	devName        map[string]string              // display name per device key (first spelling seen)
+	devSeries      map[string]int                 // number of series per device
+	devFiles       map[string]int                 // number of files per device
+	modFiles       map[string]int                 // number of files per modality
+	modBytes       map[string]int64               // input bytes per modality
+	modPixel       map[string]*valueStat          // pixel size per modality
+	modSlice       map[string]*valueStat          // slice thickness per modality
+	sizeBuckets    []int                          // number of series per seriesSizeBuckets bin
+	studyDates     dateHist                       // StudyDate per study
+	ages           map[int]int                    // studies per patient age in years at the time of the study
+	ageMissing     int                            // studies without PatientAge and without both dates
+	ageOdd         int                            // studies with an age above maxAge or below 0
+	sex            map[string]int                 // patients per PatientSex (M, F, O, "" unknown)
+	pregnancy      map[string]int                 // studies per PregnancyStatus (1-4, "" not recorded)
+	bodyPart       map[string]int                 // series per BodyPartExamined ("" not recorded)
+	trialSeries    map[uint16]int                 // series that have a group 0x0012 element, by element
+	trialValues    map[uint16]map[string]struct{} // distinct non-empty values per 0x0012 element (up to maxTrialValues)
+	trialSequence  map[uint16]bool                // the 0x0012 element is a sequence
 }
+
+// maxTrialValues limits the number of distinct values stored per 0x0012 element,
+// subject IDs can have one value per patient.
+const maxTrialValues = 1000
 
 var stats = newScanStats()
 
@@ -211,6 +230,10 @@ func newScanStats() *scanStats {
 		ages:           map[int]int{},
 		sex:            map[string]int{},
 		pregnancy:      map[string]int{},
+		bodyPart:       map[string]int{},
+		trialSeries:    map[uint16]int{},
+		trialValues:    map[uint16]map[string]struct{}{},
+		trialSequence:  map[uint16]bool{},
 	}
 }
 
@@ -323,6 +346,23 @@ func (s *scanStats) add(f fileStat) {
 		modality = f.Modality
 		s.seriesModality[f.SeriesInstanceUID] = modality
 		s.modSeries[modality]++
+		// body part and clinical trial tags are counted for the first file of a series
+		s.bodyPart[f.BodyPartExamined]++
+		for _, t := range f.TrialTags {
+			s.trialSeries[t.Element]++
+			if t.Sequence {
+				s.trialSequence[t.Element] = true
+				continue
+			}
+			vals, ok := s.trialValues[t.Element]
+			if !ok {
+				vals = map[string]struct{}{}
+				s.trialValues[t.Element] = vals
+			}
+			if t.Value != "" && len(vals) < maxTrialValues {
+				vals[t.Value] = struct{}{}
+			}
+		}
 	}
 	// devices, the key ignores case so that "SIEMENS" and "Siemens" are counted together
 	manufacturer := shortManufacturer(f.Manufacturer)
@@ -398,9 +438,32 @@ func newFileStat(ds dicom.Dataset) fileStat {
 		ModelName:         firstString(ds, tag.ManufacturerModelName),
 		Modality:          firstString(ds, tag.Modality),
 		// projection images (CR, DX, MG) often only have ImagerPixelSpacing
-		PixelSpacing:   decimalValues(ds, tag.PixelSpacing, tag.ImagerPixelSpacing),
-		SliceThickness: decimalValues(ds, tag.SliceThickness),
+		PixelSpacing:     decimalValues(ds, tag.PixelSpacing, tag.ImagerPixelSpacing),
+		SliceThickness:   decimalValues(ds, tag.SliceThickness),
+		BodyPartExamined: strings.ToUpper(firstString(ds, tag.BodyPartExamined)),
+		TrialTags:        trialTags(ds),
 	}
+}
+
+// trialTags returns the elements of group 0x0012 (clinical trial and
+// de-identification) in the top level of the dataset.
+func trialTags(ds dicom.Dataset) []trialTag {
+	var res []trialTag
+	for _, el := range ds.Elements {
+		if el.Tag.Group != 0x0012 {
+			continue
+		}
+		if el.Value.ValueType() == dicom.Sequences {
+			res = append(res, trialTag{Element: el.Tag.Element, Sequence: true})
+			continue
+		}
+		v := ""
+		if vs := valueToStrings(el.Value); len(vs) > 0 {
+			v = strings.TrimRight(strings.TrimSpace(strings.Join(vs, "\\")), "\x00")
+		}
+		res = append(res, trialTag{Element: el.Tag.Element, Value: v})
+	}
+	return res
 }
 
 // ---------------------------------------------------------------------------
@@ -643,10 +706,16 @@ type panel struct {
 	// rows that do not fit are summarized by more(number of hidden rows)
 	extra []string
 	more  func(hidden int) string
+	// optional, if set it replaces lines/extra: build returns the lines of the
+	// panel using up to spare lines more than len(lines), and the number used
+	build func(spare int) (lines []string, used int)
 }
 
 // minLines is the height of the panel without extra rows (plus one summary line).
 func (p panel) minLines() int {
+	if p.build != nil {
+		return len(p.lines)
+	}
 	if len(p.extra) > 0 {
 		return len(p.lines) + 1
 	}
@@ -655,6 +724,9 @@ func (p panel) minLines() int {
 
 // expand returns the lines of the panel using up to spare lines more than minLines.
 func (p panel) expand(spare int) (lines []string, used int) {
+	if p.build != nil {
+		return p.build(spare)
+	}
 	lines = p.lines
 	switch {
 	case len(p.extra) == 0:
@@ -894,7 +966,7 @@ func (d *liveDisplay) panels(width int, final bool) []panel {
 
 	// --- devices (Manufacturer and ManufacturerModelName)
 	if len(s.devFiles) > 0 {
-		panels = append(panels, devicePanel(s, width))
+		panels = append(panels, deviceTagPanels(s, width)...)
 	}
 
 	// --- study dates
@@ -968,6 +1040,8 @@ func (d *liveDisplay) panels(width int, final bool) []panel {
 			{"not DICOM", atomic.LoadInt32(&skipUnreadable), "31"},
 			{"DICOMDIR", atomic.LoadInt32(&skipDICOMDIR), "34"},
 			{"filter", atomic.LoadInt32(&skipFilter), "33"},
+			{"symlink outside input", atomic.LoadInt32(&skipOutside), "35"},
+			{"broken symlink", atomic.LoadInt32(&skipBrokenLink), "36"},
 		}
 		var vals []int
 		var colors, legend []string
@@ -1060,6 +1134,256 @@ func devicePanel(s *scanStats, width int) panel {
 		return paint("90", fmt_local.Sprintf(" … %d more devices", hidden))
 	}
 	return p
+}
+
+// trialTagNames are short display names for the elements of group 0x0012.
+var trialTagNames = map[uint16]string{
+	0x0010: "Sponsor",
+	0x0020: "Protocol ID",
+	0x0021: "Protocol name",
+	0x0022: "Protocol issuer",
+	0x0023: "Other protocols",
+	0x0030: "Site ID",
+	0x0031: "Site name",
+	0x0032: "Site issuer",
+	0x0040: "Subject ID",
+	0x0041: "Subject issuer",
+	0x0042: "Reading ID",
+	0x0043: "Reading issuer",
+	0x0050: "Time point ID",
+	0x0051: "Time point",
+	0x0052: "Temporal offset",
+	0x0053: "Temporal event",
+	0x0054: "Time point type",
+	0x0055: "Time point issuer",
+	0x0060: "Coord. center",
+	0x0062: "Identity removed",
+	0x0063: "De-ident method",
+	0x0064: "De-ident codes",
+	0x0071: "Series ID",
+	0x0072: "Series descr.",
+	0x0073: "Series issuer",
+	0x0081: "Ethics committee",
+	0x0082: "Ethics approval",
+	0x0083: "Consent",
+	0x0084: "Distribution",
+	0x0085: "Consent flag",
+}
+
+// trialTagsFirst are listed before all other 0x0012 elements, in this order:
+// sponsor name, protocol ID, protocol name and site name.
+var trialTagsFirst = []uint16{0x0010, 0x0020, 0x0021, 0x0031}
+
+// trialTagsFirstRank returns the position of element in trialTagsFirst, or
+// len(trialTagsFirst) for all other elements.
+func trialTagsFirstRank(element uint16) int {
+	for i, e := range trialTagsFirst {
+		if e == element {
+			return i
+		}
+	}
+	return len(trialTagsFirst)
+}
+
+// trialTagName returns a short name for the element of group 0x0012.
+func trialTagName(element uint16) string {
+	if n, ok := trialTagNames[element]; ok {
+		return n
+	}
+	if info, err := tag.Find(tag.Tag{Group: 0x0012, Element: element}); err == nil && info.Keyword != "" {
+		return strings.Replace(info.Keyword, "ClinicalTrial", "", 1)
+	}
+	return fmt.Sprintf("(0012,%04X)", element)
+}
+
+const (
+	bodyPartRows = 4 // minimum rows of the body part chart, including the "… more" row
+	trialTagRows = 7 // minimum rows of the clinical trial chart, including the "… more" row
+	tagBarWidth  = 10
+)
+
+// tagChartRow is one row of the body part and clinical trial charts.
+type tagChartRow struct {
+	name  string
+	count int
+	note  string // gray text after the count
+	color string
+}
+
+// tagColumnData is a copy of the numbers for the body part and clinical trial
+// charts. The live display draws the charts after the stats lock is released,
+// so the charts must not read the maps of scanStats directly.
+type tagColumnData struct {
+	nSeries int
+	body    []tagChartRow
+	trial   []tagChartRow
+}
+
+// newTagColumnData copies the rows of both charts from s, the caller must hold s.mu.
+func newTagColumnData(s *scanStats) tagColumnData {
+	nSeries := len(s.seriesModality)
+
+	var body []tagChartRow
+	for k, n := range s.bodyPart {
+		r := tagChartRow{name: k, count: n, color: "36"}
+		if k == "" {
+			r.name, r.color = "(not recorded)", "90"
+		}
+		body = append(body, r)
+	}
+	sort.Slice(body, func(i, j int) bool {
+		if body[i].count == body[j].count {
+			return body[i].name < body[j].name
+		}
+		return body[i].count > body[j].count
+	})
+
+	elements := make([]uint16, 0, len(s.trialSeries))
+	for e := range s.trialSeries {
+		elements = append(elements, e)
+	}
+	// the trialTagsFirst in their order, then the most common first, equal counts in the order of the standard
+	sort.Slice(elements, func(i, j int) bool {
+		fi, fj := trialTagsFirstRank(elements[i]), trialTagsFirstRank(elements[j])
+		if fi != fj {
+			return fi < fj
+		}
+		a, b := s.trialSeries[elements[i]], s.trialSeries[elements[j]]
+		if a == b {
+			return elements[i] < elements[j]
+		}
+		return a > b
+	})
+	var trial []tagChartRow
+	for _, e := range elements {
+		r := tagChartRow{name: trialTagName(e), count: s.trialSeries[e], color: "34"}
+		switch n := len(s.trialValues[e]); {
+		case s.trialSequence[e]:
+			r.note = "sequence"
+		case n == 0:
+			r.note = "empty"
+		case n == 1:
+			for v := range s.trialValues[e] {
+				r.note = v
+			}
+		case n >= maxTrialValues:
+			r.note = fmt_local.Sprintf("%d+ values", maxTrialValues)
+		default:
+			r.note = fmt_local.Sprintf("%d values", n)
+		}
+		trial = append(trial, r)
+	}
+	return tagColumnData{nSeries: nSeries, body: body, trial: trial}
+}
+
+// tagColumn draws the body part chart above the clinical trial chart, it is
+// placed next to the devices. Bars are relative to the number of series.
+// The column uses up to height lines (at least bodyPartRows and trialTagRows
+// rows per chart), lines that are not needed for the data are not returned.
+func (d tagColumnData) tagColumn(width int, height int) []string {
+	nSeries, body, trial := d.nSeries, d.body, d.trial
+
+	// shared columns so that the bars of both charts line up
+	nameW, countW := 0, 0
+	for _, r := range append(append([]tagChartRow{}, body...), trial...) {
+		nameW = max(nameW, utf8.RuneCountInString(r.name))
+		countW = max(countW, len(fmt_local.Sprintf("%d", r.count)))
+	}
+	nameW = min(nameW, 18)
+
+	chart := func(rows []tagChartRow, maxRows int, what string) []string {
+		var lines []string
+		for i, r := range rows {
+			if i == maxRows-1 && len(rows) > maxRows {
+				lines = append(lines, paint("90", fmt_local.Sprintf(" … %d more %s", len(rows)-i, what)))
+				break
+			}
+			line := " " + paint(r.color, padRight(truncateVisible(r.name, nameW), nameW)) + " " +
+				paint(r.color, hbar(float64(r.count), float64(nSeries), tagBarWidth)) + " " +
+				padLeft(fmt_local.Sprintf("%d", r.count), countW)
+			if r.note != "" {
+				line += " " + paint("90", r.note)
+			}
+			lines = append(lines, truncateVisible(line, width))
+		}
+		return lines
+	}
+
+	// rows per chart: the minimum, then the lines left are given in turns to the
+	// charts that have hidden rows, starting with the clinical trial chart
+	bodyRows, trialRows := min(len(body), bodyPartRows), min(len(trial), trialTagRows)
+	trialTurn := true
+	for left := height - 2 - bodyRows - trialRows; left > 0; left-- {
+		hiddenBody, hiddenTrial := len(body)-bodyRows, len(trial)-trialRows
+		if hiddenBody <= 0 && hiddenTrial <= 0 {
+			break
+		}
+		if hiddenTrial > 0 && (trialTurn || hiddenBody <= 0) {
+			trialRows++
+		} else {
+			bodyRows++
+		}
+		trialTurn = !trialTurn
+	}
+
+	lines := []string{" " + paint("1", "Body part") + paint("90", " series")}
+	lines = append(lines, chart(body, bodyRows, "body parts")...)
+	if len(trial) == 0 {
+		return append(lines, " "+paint("1", "Clinical trial (0012)")+paint("90", " none"))
+	}
+	lines = append(lines, " "+paint("1", "Clinical trial (0012)")+paint("90", " series with tag"))
+	return append(lines, chart(trial, trialRows, "tags")...)
+}
+
+// deviceTagPanels shows the devices and, next to them, the body part and clinical
+// trial charts. The charts grow to the height of the device list that is shown.
+// If the terminal is too narrow the charts are shown below the devices.
+func deviceTagPanels(s *scanStats, width int) []panel {
+	const minTagWidth, minDeviceWidth = 44, 60
+	if width < minTagWidth+minDeviceWidth+3 {
+		dev := devicePanel(s, width)
+		tags := panel{priority: 45, lines: append([]string{""}, newTagColumnData(s).tagColumn(width, 0)...)}
+		return []panel{dev, tags}
+	}
+	// the devices get what is left after a tag column of up to 60 cells
+	dev := devicePanel(s, width-min(max(width*2/5, minTagWidth), 60)-3)
+	leftW := 0
+	for _, l := range append(append([]string{}, dev.lines...), dev.extra...) {
+		leftW = max(leftW, visibleLen(l))
+	}
+	if dev.more != nil {
+		leftW = max(leftW, visibleLen(dev.more(len(dev.extra))))
+	}
+	sep := "  " + paint("90", "│")
+	rightW := width - leftW - 3
+
+	// merge places the tag column next to the device lines, the first line of
+	// the device panel is empty, the column starts there
+	merge := func(left []string, right []string) []string {
+		rows := append([]string{}, left...)
+		for len(rows) < len(right) {
+			rows = append(rows, "")
+		}
+		for i, r := range right {
+			rows[i] = padRight(rows[i], leftW) + sep + r
+		}
+		return rows
+	}
+	// smallest version: the device rows without extra rows and the minimum tag column
+	// build runs after the stats lock is released, it only uses this copy
+	data := newTagColumnData(s)
+	minRight := data.tagColumn(rightW, 0)
+	minH := max(dev.minLines(), len(minRight))
+	devMin, _ := dev.expand(minH - dev.minLines())
+	p := panel{priority: dev.priority, lines: merge(devMin, minRight)}
+	p.build = func(spare int) ([]string, int) {
+		// devices use the spare lines first, the tag column follows their height
+		left, _ := dev.expand(minH - dev.minLines() + spare)
+		right := data.tagColumn(rightW, max(len(left), len(minRight)))
+		rows := merge(left, right)
+		return rows, max(len(rows)-len(p.lines), 0)
+	}
+	return []panel{p}
 }
 
 // agePanel draws the number of studies per patient age in years.
@@ -1203,6 +1527,9 @@ func columnChart(counts []int, labels []string, color string, width int) []strin
 				ch = vLevels[cell]
 			case r == 0 && c == 0:
 				ch = paint("90", "·")
+				if !noColor && color != "" {
+					ch += "\033[" + color + "m" // paint ends with a reset, continue in the chart color
+				}
 			default:
 				ch = " "
 			}

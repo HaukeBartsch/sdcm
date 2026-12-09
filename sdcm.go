@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"math"
 	"os"
@@ -306,7 +307,8 @@ func copyFileContents(src, dst string) (bytesWritten int64, err error) {
 		return 0, err
 	}
 	defer in.Close()
-	out, err := os.Create(dst)
+	// O_EXCL: never overwrite, another worker may have created dst concurrently
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0666)
 	if err != nil {
 		return 0, err
 	}
@@ -321,6 +323,31 @@ func copyFileContents(src, dst string) (bytesWritten int64, err error) {
 	}
 	err = out.Sync()
 	return bytesWritten, err
+}
+
+// createUnique calls create(path) for dst. If dst exists already (maybe created a
+// moment ago by another worker) it retries with dst_001.ext, dst_002.ext, ... .
+// create must fail with an fs.ErrExist error if the path exists, that makes
+// reserving the file name atomic. Returns the path that was created.
+func createUnique(dst string, create func(string) error) (string, error) {
+	dir := filepath.Dir(dst)
+	base := filepath.Base(dst)
+	ext := filepath.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	path := dst
+	for c := 1; ; c++ {
+		err := create(path)
+		if !errors.Is(err, fs.ErrExist) {
+			if c > 1 {
+				atomic.AddInt32(&renamedDuplicates, 1)
+				if debugFlag {
+					fmt.Fprintf(os.Stderr, "make file name unique: \"%s\"\n\n", path)
+				}
+			}
+			return path, err
+		}
+		path = filepath.Join(dir, fmt.Sprintf("%s_%03d%s", stem, c, ext))
+	}
 }
 
 func printMem() {
@@ -915,22 +942,8 @@ func processDataset(dataset dicom.Dataset, path string, oOrderPath string, in_fi
 		fname = pathPieces[len(pathPieces)-1]
 		outputPath = oOrderPatientPath
 		outputPathFileName = fmt.Sprintf("%s/%s", outputPath, fname)
-
-		_, err = os.Stat(outputPathFileName)
-		var c int = 0
-		for !os.IsNotExist(err) {
-			if c == 0 {
-				atomic.AddInt32(&renamedDuplicates, 1)
-			}
-			c = c + 1 // make filename unique by adding a number
-			fname := fmt.Sprintf("%s_%03d%s", strings.TrimSuffix(fname, filepath.Ext(fname)), c, filepath.Ext(fname))
-			outputPathFileName = fmt.Sprintf("%s/%s", outputPath, fname)
-			//outputPathFileName := fmt.Sprintf("%s/%s_%03d.dcm", outputPath, SOPInstanceUID, c)
-			_, err = os.Stat(outputPathFileName)
-		}
-		if debugFlag && c != 0 {
-			fmt.Fprintf(os.Stderr, "[%d] make file name unique: \"%s\"\n\n", atomic.LoadInt32(&counterError), outputPathFileName)
-		}
+		// If the file name exists already a _001 suffix is added when the file is
+		// created (createUnique), the suffix does not change the directory.
 		// Check if outputPathFileName is still part of the output folder.
 		// This is a security check to prevent writing files outside of the output folder.
 		// The output folder may have been given as a relative path; compare absolute paths
@@ -972,7 +985,11 @@ func processDataset(dataset dicom.Dataset, path string, oOrderPath string, in_fi
 	if methodFlag == "copy" {
 		// Skip copy when writing to an archive — the archive writer handles it.
 		if !isArchiveFile(output) {
-			bw, err = copyFileContents(in_file, outputPathFileName)
+			outputPathFileName, err = createUnique(outputPathFileName, func(p string) error {
+				var e error
+				bw, e = copyFileContents(in_file, p)
+				return e
+			})
 			// if we really copy the file we can also check for preserve
 			_, ok := preserve["timestamp"]
 			if ok {
@@ -1002,18 +1019,25 @@ func processDataset(dataset dicom.Dataset, path string, oOrderPath string, in_fi
 		//if cleanTarget != InputDataPath && !strings.HasPrefix(cleanTarget, inputPrefix) {
 		//	exitGracefully(fmt.Errorf("symlink target %s resolves outside input folder %s", in_file, InputDataPath))
 		//}
-		// TODO: this can fail, we test for the file above but here some time went by
-		if err = os.Symlink(in_file, outputPathFileName); err != nil {
+		// os.Symlink fails with fs.ErrExist if the name is taken, createUnique picks the next free name
+		if outputPathFileName, err = createUnique(outputPathFileName, func(p string) error {
+			return os.Symlink(in_file, p)
+		}); err != nil {
 			fmt.Fprintf(os.Stderr, "Warning: could not create symlink %s for \"%s\", \"%s\"\n", in_file, outputPathFileName, err)
 		}
 	} else if methodFlag == "emptyfile" { // TODO: do we keep this option?
 		// don't do anything else
-		emptyfile, e := os.Create(outputPathFileName)
-		if e != nil {
-			log.Fatal(e)
+		outputPathFileName, err = createUnique(outputPathFileName, func(p string) error {
+			emptyfile, e := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0666)
+			if e != nil {
+				return e
+			}
+			return emptyfile.Close()
+		})
+		if err != nil {
+			log.Fatal(err)
 		}
 		log.Println("Create empty file:", outputPathFileName)
-		emptyfile.Close()
 	} else if methodFlag == "dirs_only" { // TODO: do we keep this option?
 		// don't do anything else
 		// remove the filename (keep the directory)
@@ -1130,21 +1154,23 @@ func walkFunc(path string, info os.FileInfo, err error) error {
 		}
 		checkPath = filepath.Join(checkPath, component)
 		if info, err := os.Lstat(checkPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
-			linkTarget, err := os.Readlink(checkPath)
-			if err != nil {
-				exitGracefully(fmt.Errorf("could not read symlink %s: %v", checkPath, err))
-			}
-			if !filepath.IsAbs(linkTarget) {
-				linkTarget = filepath.Clean(filepath.Join(filepath.Dir(checkPath), linkTarget))
-			} else {
-				linkTarget = filepath.Clean(linkTarget)
-			}
-			inputPrefix := InputDataPath
+			// Resolve the whole chain of links (a -> b -> c), a single Readlink would
+			// only see the first hop. Compare with the resolved input folder because
+			// the input folder itself may be below a symlink (/tmp -> /private/tmp).
+			linkTarget, err := filepath.EvalSymlinks(checkPath)
+			inputRoot, err2 := filepath.EvalSymlinks(InputDataPath)
+			inputPrefix := inputRoot
 			if !strings.HasSuffix(inputPrefix, string(filepath.Separator)) {
 				inputPrefix += string(filepath.Separator)
 			}
-			if linkTarget != InputDataPath && !strings.HasPrefix(linkTarget, inputPrefix) {
-				exitGracefully(fmt.Errorf("symlink %s resolves outside input folder %s", checkPath, InputDataPath))
+			if err != nil || err2 != nil || (linkTarget != inputRoot && !strings.HasPrefix(linkTarget, inputPrefix)) {
+				// Skip this file (do not read it) but keep sorting the rest of the input.
+				nSkip := countSkip(&skipOutside)
+				log.Printf("[%d] ignore file, symlink %s resolves outside input folder %s\n\n", nSkip, checkPath, InputDataPath)
+				if debugFlag {
+					fmt.Fprintf(os.Stderr, "[%d] ignore file, symlink %s resolves outside input folder %s\n\n", nSkip, checkPath, InputDataPath)
+				}
+				return nil
 			}
 		}
 	}
@@ -1248,7 +1274,27 @@ func sort_dicoms(source_paths []string, dest_path string) int32 {
 		cwalk.NumWorkers = num_workers
 		cwalk.BufferSize = cwalk.NumWorkers
 		err := cwalk.WalkWithSymlinks(InputDataPath, walkFunc)
-		if err != nil {
+		var walkErrors cwalk.WalkerErrorList
+		if errors.As(err, &walkErrors) {
+			// The walk finished but some entries could not be read. Broken symlinks
+			// are common (links into an unmounted drive), count them as skipped
+			// instead of printing one line per file.
+			var nBroken int32 = 0
+			for _, we := range walkErrors.ErrorList {
+				if strings.HasPrefix(we.Error(), "Broken symlink: ") {
+					nBroken++
+					countSkip(&skipBrokenLink)
+					if debugFlag {
+						fmt.Fprintf(os.Stderr, "ignore file, %s\n", we.Error())
+					}
+					continue
+				}
+				fmt.Fprintf(os.Stderr, "Warning: %s (input %s)\n", we.Error(), InputDataPath)
+			}
+			if nBroken > 0 {
+				fmt.Fprintf(os.Stderr, "Warning: skipped %d broken symlinks in %s (use -debug to list them)\n", nBroken, InputDataPath)
+			}
+		} else if err != nil {
 			fmt.Fprintf(os.Stderr, "Error: input directory does not exist (%s). Internal error: \"%s\", skip folder\n", InputDataPath, err.Error())
 			/*for i, errors := range err.(cwalk.WalkerErrorList).ErrorList {
 				fmt.Printf("Error [%d]: %s\n", i, errors)
