@@ -1741,7 +1741,7 @@ func main() {
 		if methodFlag != "link" {
 			sizeStr = fmt.Sprintf("[%s]", FormatFileSize(float64(bytesWritten), 1000.0)) // need MB not MiB
 		}
-		fmt.Printf("\ndone in %s %s\n", time.Since(startTime), sizeStr)
+		fmt.Printf("\033[2Kdone in %s %s\n", time.Since(startTime).Round(time.Millisecond), sizeStr)
 	}
 
 	if !quietFlag {

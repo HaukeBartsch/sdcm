@@ -740,13 +740,18 @@ func (p panel) expand(spare int) (lines []string, used int) {
 	}
 }
 
+// finalLines is the number of lines printed after the final frame ("done in"
+// and "sorted"). They are kept empty below every live frame, so that the screen
+// does not scroll when they are printed.
+const finalLines = 2
+
 // draw renders one frame, it overwrites the previous frame.
 func (d *liveDisplay) draw(final bool) {
 	width, height := terminalSize()
 	width-- // never write into the last column, some terminals wrap early
 	panels := d.panels(width, final)
 
-	maxLines := height - 2
+	maxLines := height - 2 - finalLines
 	total := func() int {
 		n := 0
 		for _, p := range panels {
@@ -780,6 +785,12 @@ func (d *liveDisplay) draw(final bool) {
 			b.WriteString("\033[2K")
 			b.WriteString(truncateVisible(l, width))
 			b.WriteString("\n")
+			lines++
+		}
+	}
+	if !final { // empty lines for the final "done in" and "sorted" lines
+		for i := 0; i < finalLines; i++ {
+			b.WriteString("\033[2K\n")
 			lines++
 		}
 	}
@@ -939,7 +950,7 @@ func (d *liveDisplay) panels(width int, final bool) []panel {
 		lines := []string{""}
 		for i, m := range mods {
 			c := modalityColor(m, i)
-			nums := padLeft(seriesCol[i], seriesW) + paint("90", " · ") + padLeft(filesCol[i], filesW)
+			nums := padLeft(filesCol[i], filesW) + paint("90", " · ") + padLeft(seriesCol[i], seriesW)
 			if showBytes {
 				nums += paint("90", " · ") + padLeft(bytesCol[i], bytesW)
 			}
@@ -1118,10 +1129,18 @@ func devicePanel(s *scanStats, width int) panel {
 	nameW = min(nameW, 40, max(width-numbersW-3-6, 8))
 	barW := min(max(width-nameW-numbersW-3, 3), 30)
 	p := panel{priority: 50, lines: []string{""}}
+	// one color per manufacturer, the part of the key before "|" is the upper
+	// case displayed manufacturer name, colors are given in the order of the list
+	colors := map[string]string{}
 	for i, k := range keys {
-		c := fallbackColors[i%len(fallbackColors)]
+		maker := strings.SplitN(k, "|", 2)[0]
+		c, ok := colors[maker]
+		if !ok {
+			c = fallbackColors[len(colors)%len(fallbackColors)]
+			colors[maker] = c
+		}
 		name := truncateVisible(s.devName[k], nameW)
-		nums := padLeft(seriesCol[i], seriesW) + paint("90", " · ") + padLeft(filesCol[i], filesW)
+		nums := padLeft(filesCol[i], filesW) + paint("90", " · ") + padLeft(seriesCol[i], seriesW)
 		row := " " + paint(c, padRight(name, nameW)) + " " +
 			paint(c, hbar(float64(s.devFiles[k]), float64(maxFiles), barW)) + " " + nums
 		if i < minDevices {
