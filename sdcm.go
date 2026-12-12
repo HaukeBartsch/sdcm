@@ -1681,7 +1681,7 @@ func main() {
 	if _, err := os.Stat(output); err == nil {
 		isEmpty, _ := IsEmpty(output)
 		if !isEmpty && !braveFlag {
-			exitGracefully(fmt.Errorf("output path %s already exists, cowardly refusing to continue. Clear its content, specify a new directory or be -brave", pos_args[len(pos_args)-1]))
+			exitGracefully(fmt.Errorf("output path %s already exists, cowardly refusing to continue. Clear its contents, specify a new directory, or be -brave", pos_args[len(pos_args)-1]))
 		}
 	}
 
