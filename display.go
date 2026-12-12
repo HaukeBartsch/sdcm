@@ -947,7 +947,7 @@ func (d *liveDisplay) panels(width int, final bool) []panel {
 		}
 		nameW = min(nameW, 40, max(width-numbersW-3-6, 8))
 		barW := min(max(width-nameW-numbersW-3, 3), 50)
-		lines := []string{""}
+		lines := []string{"", " " + paint("1", "Modality") + paint("90", " files")}
 		for i, m := range mods {
 			c := modalityColor(m, i)
 			nums := padLeft(filesCol[i], filesW) + paint("90", " · ") + padLeft(seriesCol[i], seriesW)
@@ -1128,7 +1128,7 @@ func devicePanel(s *scanStats, width int) panel {
 	numbersW := seriesW + filesW + 3
 	nameW = min(nameW, 40, max(width-numbersW-3-6, 8))
 	barW := min(max(width-nameW-numbersW-3, 3), 30)
-	p := panel{priority: 50, lines: []string{""}}
+	p := panel{priority: 50, lines: []string{"", " " + paint("1", "Manufacturer") + paint("90", " model, files")}}
 	// one color per manufacturer, the part of the key before "|" is the upper
 	// case displayed manufacturer name, colors are given in the order of the list
 	colors := map[string]string{}
@@ -1377,7 +1377,8 @@ func deviceTagPanels(s *scanStats, width int) []panel {
 	rightW := width - leftW - 3
 
 	// merge places the tag column next to the device lines, the first line of
-	// the device panel is empty, the column starts there
+	// the device panel is empty, the column starts there with an empty line so
+	// that the titles of the devices and of the body part chart line up
 	merge := func(left []string, right []string) []string {
 		rows := append([]string{}, left...)
 		for len(rows) < len(right) {
@@ -1391,14 +1392,17 @@ func deviceTagPanels(s *scanStats, width int) []panel {
 	// smallest version: the device rows without extra rows and the minimum tag column
 	// build runs after the stats lock is released, it only uses this copy
 	data := newTagColumnData(s)
-	minRight := data.tagColumn(rightW, 0)
+	column := func(height int) []string {
+		return append([]string{""}, data.tagColumn(rightW, height-1)...)
+	}
+	minRight := column(0)
 	minH := max(dev.minLines(), len(minRight))
 	devMin, _ := dev.expand(minH - dev.minLines())
 	p := panel{priority: dev.priority, lines: merge(devMin, minRight)}
 	p.build = func(spare int) ([]string, int) {
 		// devices use the spare lines first, the tag column follows their height
 		left, _ := dev.expand(minH - dev.minLines() + spare)
-		right := data.tagColumn(rightW, max(len(left), len(minRight)))
+		right := column(max(len(left), len(minRight)))
 		rows := merge(left, right)
 		return rows, max(len(rows)-len(p.lines), 0)
 	}
