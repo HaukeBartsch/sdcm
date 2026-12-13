@@ -59,10 +59,12 @@ type fileStat struct {
 	StudyInstanceUID  string
 	SeriesInstanceUID string
 	StudyDate         string
+	StudyTime         string
 	PatientBirthDate  string
 	PatientSex        string
 	PregnancyStatus   string
 	PatientAge        string
+	PatientWeight     string
 	Manufacturer      string
 	ModelName         string
 	Modality          string
@@ -114,9 +116,15 @@ type scanStats struct {
 	modSlice       map[string]*valueStat          // slice thickness per modality
 	sizeBuckets    []int                          // number of series per seriesSizeBuckets bin
 	studyDates     dateHist                       // StudyDate per study
+	studyHours     []int                          // studies per hour of the day of StudyTime (0-23)
+	timeMissing    int                            // studies without StudyTime
+	timeOdd        int                            // studies with an unparsable StudyTime
 	ages           map[int]int                    // studies per patient age in years at the time of the study
 	ageMissing     int                            // studies without PatientAge and without both dates
 	ageOdd         int                            // studies with an age above maxAge or below 0
+	weights        map[int]int                    // studies per patient weight in kg (rounded)
+	weightMissing  int                            // studies without PatientWeight (or 0)
+	weightOdd      int                            // studies with a weight above maxWeight or unparsable
 	sex            map[string]int                 // patients per PatientSex (M, F, O, "" unknown)
 	pregnancy      map[string]int                 // studies per PregnancyStatus (1-4, "" not recorded)
 	bodyPart       map[string]int                 // series per BodyPartExamined ("" not recorded)
@@ -231,7 +239,9 @@ func newScanStats() *scanStats {
 		modSlice:       map[string]*valueStat{},
 		sizeBuckets:    make([]int, len(seriesSizeBuckets)),
 		studyDates:     dateHist{buckets: map[int]int{}, minYear: 1980},
+		studyHours:     make([]int, 24),
 		ages:           map[int]int{},
+		weights:        map[int]int{},
 		sex:            map[string]int{},
 		pregnancy:      map[string]int{},
 		bodyPart:       map[string]int{},
@@ -263,7 +273,41 @@ func parseStudyDate(s string) (year int, month int, ok bool) {
 	return year, month, true
 }
 
+// parseStudyHour returns the hour of a DICOM time (HHMMSS.FFFFFF, HHMM, HH
+// or the older HH:MM:SS).
+func parseStudyHour(s string) (int, bool) {
+	s = strings.TrimSpace(s)
+	if len(s) < 2 {
+		return 0, false
+	}
+	h, err := strconv.Atoi(s[:2])
+	if err != nil || h < 0 || h > 23 {
+		return 0, false
+	}
+	return h, true
+}
+
 const maxAge = 120 // older patients are counted as implausible
+
+const maxWeight = 400 // heavier patients (in kg) are counted as implausible
+
+// patientWeight returns PatientWeight (DS, in kg) rounded to whole kg. An empty
+// or zero weight is treated as missing, a negative or unparsable one is
+// reported as implausible by returning a value above maxWeight.
+func patientWeight(ws string) (int, bool) {
+	ws = strings.TrimSpace(ws)
+	if ws == "" {
+		return 0, false
+	}
+	w, err := strconv.ParseFloat(ws, 64)
+	if err != nil || math.IsNaN(w) || math.IsInf(w, 0) || w < 0 {
+		return maxWeight + 1, true
+	}
+	if w == 0 { // many systems write 0 if the weight is not known
+		return 0, false
+	}
+	return max(int(math.Round(w)), 1), true
+}
 
 // patientAge returns the age in years at the time of the study. PatientAge
 // (nnnD, nnnW, nnnM or nnnY) is used if present, otherwise the age is
@@ -331,12 +375,26 @@ func (s *scanStats) add(f fileStat) {
 	if _, ok := s.studies[f.StudyInstanceUID]; !ok { // pregnancy status can change between studies
 		s.studies[f.StudyInstanceUID] = struct{}{}
 		s.studyDates.add(f.StudyDate)
+		if strings.TrimSpace(f.StudyTime) == "" {
+			s.timeMissing++
+		} else if h, ok := parseStudyHour(f.StudyTime); !ok {
+			s.timeOdd++
+		} else {
+			s.studyHours[h]++
+		}
 		if age, ok := patientAge(f.PatientAge, f.PatientBirthDate, f.StudyDate); !ok {
 			s.ageMissing++
 		} else if age < 0 || age > maxAge {
 			s.ageOdd++
 		} else {
 			s.ages[age]++
+		}
+		if w, ok := patientWeight(f.PatientWeight); !ok {
+			s.weightMissing++
+		} else if w > maxWeight {
+			s.weightOdd++
+		} else {
+			s.weights[w]++
 		}
 		switch f.PregnancyStatus {
 		case "1", "2", "3", "4":
@@ -436,10 +494,12 @@ func newFileStat(ds dicom.Dataset) fileStat {
 		StudyInstanceUID:  firstString(ds, tag.StudyInstanceUID),
 		SeriesInstanceUID: firstString(ds, tag.SeriesInstanceUID),
 		StudyDate:         firstString(ds, tag.StudyDate),
+		StudyTime:         firstString(ds, tag.StudyTime),
 		PatientBirthDate:  firstString(ds, tag.PatientBirthDate),
 		PatientSex:        strings.ToUpper(firstString(ds, tag.PatientSex)),
 		PregnancyStatus:   firstString(ds, tag.PregnancyStatus),
 		PatientAge:        firstString(ds, tag.PatientAge),
+		PatientWeight:     firstString(ds, tag.PatientWeight),
 		Manufacturer:      firstString(ds, tag.Manufacturer),
 		ModelName:         firstString(ds, tag.ManufacturerModelName),
 		Modality:          firstString(ds, tag.Modality),
@@ -989,12 +1049,13 @@ func (d *liveDisplay) panels(width int, final bool) []panel {
 	// --- study dates
 	if len(s.studies) > 0 {
 		title := label("Study dates") + fmt_local.Sprintf("%d studies", len(s.studies))
-		panels = append(panels, panel{priority: 10, lines: append([]string{""}, datePanel(title, &s.studyDates, "34", width)...)})
+		dates := func(w int) []string { return datePanel(title, &s.studyDates, "34", w) }
+		panels = append(panels, panel{priority: 10, lines: append([]string{""}, sideBySide(width, dates, func(w int) []string { return timePanel(s, w) })...)})
 	}
 
 	// --- demographics: age, sex and pregnancy status
 	if len(s.patients) > 0 {
-		panels = append(panels, panel{priority: 12, lines: agePanel(s, width)})
+		panels = append(panels, panel{priority: 12, lines: ageWeightPanel(s, width)})
 
 		var lines []string
 		sexes := []struct{ key, name, color string }{
@@ -1414,6 +1475,92 @@ func deviceTagPanels(s *scanStats, width int) []panel {
 		return rows, max(len(rows)-len(p.lines), 0)
 	}
 	return []panel{p}
+}
+
+// ageWeightPanel places the age and the weight charts next to each other,
+// on narrow terminals the weight chart is shown below the age chart.
+func ageWeightPanel(s *scanStats, width int) []string {
+	return sideBySide(width, func(w int) []string { return agePanel(s, w) }, func(w int) []string { return weightPanel(s, w) })
+}
+
+// sideBySide draws two charts next to each other, each in half of the width.
+// On narrow terminals the right chart is shown below the left chart.
+func sideBySide(width int, leftFn, rightFn func(width int) []string) []string {
+	sep := " " + paint("90", "│") + " "
+	leftW := (width - 3) / 2
+	rightW := width - 3 - leftW
+	if leftW < 60 {
+		return append(leftFn(width), rightFn(width)...)
+	}
+	left, right := leftFn(leftW), rightFn(rightW)
+	rows := max(len(left), len(right))
+	lines := make([]string, rows)
+	for i := 0; i < rows; i++ {
+		l, r := "", ""
+		if i < len(left) {
+			l = truncateVisible(left[i], leftW)
+		}
+		if i < len(right) {
+			r = truncateVisible(right[i], rightW)
+		}
+		lines[i] = padRight(l, leftW) + sep + r
+	}
+	return lines
+}
+
+// timePanel draws the number of studies per hour of the day of StudyTime.
+func timePanel(s *scanStats, width int) []string {
+	n := 0
+	for _, c := range s.studyHours {
+		n += c
+	}
+	header := label("Study time") + fmt_local.Sprintf("%d studies", n)
+	if n > 0 {
+		header += paint("90", " · by hour of day")
+	}
+	if s.timeMissing > 0 {
+		header += paint("31", fmt_local.Sprintf(" · %d without time", s.timeMissing))
+	}
+	if s.timeOdd > 0 {
+		header += paint("31", fmt_local.Sprintf(" · %d implausible", s.timeOdd))
+	}
+	if n == 0 {
+		return []string{header}
+	}
+	labels := make([]string, 24)
+	for h := 0; h < 24; h += 6 {
+		labels[h] = strconv.Itoa(h)
+	}
+	return append([]string{header}, columnChart(s.studyHours, labels, "34", width)...)
+}
+
+// weightPanel draws the number of studies per patient weight in kg.
+func weightPanel(s *scanStats, width int) []string {
+	n, median, lightest, heaviest := histStats(s.weights)
+	header := label("Weight") + fmt_local.Sprintf("%d studies", n)
+	if n > 0 {
+		header += paint("90", fmt.Sprintf(" · median %d (%d–%d) kg", median, lightest, heaviest))
+	}
+	if s.weightMissing > 0 {
+		header += paint("31", fmt_local.Sprintf(" · %d without weight", s.weightMissing))
+	}
+	if s.weightOdd > 0 {
+		header += paint("31", fmt_local.Sprintf(" · %d implausible", s.weightOdd))
+	}
+	if n == 0 {
+		return []string{header}
+	}
+	// the axis starts at 0 and ends at the next multiple of 10 above the heaviest patient
+	last := (heaviest/10 + 1) * 10
+	counts := make([]int, last+1)
+	labels := make([]string, last+1)
+	for w := 0; w <= last; w++ {
+		counts[w] = s.weights[w]
+		if w%20 == 0 {
+			labels[w] = strconv.Itoa(w)
+		}
+	}
+	return append([]string{header}, columnChart(counts, labels, "36", width)...)
 }
 
 // agePanel draws the number of studies per patient age in years.

@@ -68,7 +68,7 @@ sdcm -summary json -method dirs_only (input folder) (output folder) > summary.js
 | `-summary text` / `-summary text:report.txt` | the plain text summary, on stdout or in a file |
 | `-quiet` | prints nothing, except a summary requested with `-summary` |
 
-The JSON summary contains `files_sorted`, `skipped` (by reason), `patients`, `studies`, `series`, `modalities` (files, series, input bytes, pixel spacing and slice thickness in mm), `devices` (manufacturer and model), `body_parts` (`null` if BodyPartExamined is not recorded), `clinical_trial_tags` (with all distinct values, up to 1,000 per tag), `study_dates`, `age_at_study`, `sex_patients`, `pregnancy_status_studies` and `images_per_series`. Set `SDCM_PROGRESS_SECONDS` to change the interval of the progress lines.
+The JSON summary contains `files_sorted`, `skipped` (by reason), `patients`, `studies`, `series`, `modalities` (files, series, input bytes, pixel spacing and slice thickness in mm), `devices` (manufacturer and model), `body_parts` (`null` if BodyPartExamined is not recorded), `clinical_trial_tags` (with all distinct values, up to 1,000 per tag), `study_dates`, `study_times` (studies per hour of the day), `age_at_study`, `weight_at_study` (PatientWeight in kg), `sex_patients`, `pregnancy_status_studies` and `images_per_series`. Set `SDCM_PROGRESS_SECONDS` to change the interval of the progress lines.
 
 ## Details
 

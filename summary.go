@@ -114,6 +114,22 @@ type summaryAge struct {
 	Implausible int            `json:"implausible"`
 }
 
+type summaryTimes struct {
+	ByHour      []int `json:"by_hour"` // studies per hour of the day, index 0-23
+	Missing     int   `json:"missing"`
+	Implausible int   `json:"implausible"`
+}
+
+type summaryWeight struct {
+	Studies     int            `json:"studies"` // studies with a plausible weight
+	Median      *int           `json:"median_kg"`
+	Min         *int           `json:"min_kg"`
+	Max         *int           `json:"max_kg"`
+	ByKg        map[string]int `json:"by_kg"`
+	Missing     int            `json:"missing"`
+	Implausible int            `json:"implausible"`
+}
+
 type summarySkipped struct {
 	Total          int `json:"total"`
 	Extension      int `json:"extension"`
@@ -154,7 +170,9 @@ type summary struct {
 	BodyParts         []summaryBodyPart `json:"body_parts"`
 	ClinicalTrialTags []summaryTrialTag `json:"clinical_trial_tags"`
 	StudyDates        summaryDates      `json:"study_dates"`
+	StudyTimes        summaryTimes      `json:"study_times"`
 	Age               summaryAge        `json:"age_at_study"`
+	Weight            summaryWeight     `json:"weight_at_study"`
 	Sex               []summaryCount    `json:"sex_patients"`
 	Pregnancy         []summaryCount    `json:"pregnancy_status_studies"`
 	ImagesPerSeries   []summaryCount    `json:"images_per_series"`
@@ -172,25 +190,31 @@ func newRange(v *valueStat) *summaryRange {
 // ageStats returns the number of studies with a plausible age and the median,
 // youngest and oldest age (-1 if there are none).
 func ageStats(s *scanStats) (n, median, youngest, oldest int) {
-	median, youngest, oldest = -1, -1, -1
-	for age, c := range s.ages {
+	return histStats(s.ages)
+}
+
+// histStats returns the number of entries and the median, smallest and
+// largest key of a histogram with non-negative keys (-1 if it is empty).
+func histStats(h map[int]int) (n, median, lo, hi int) {
+	median, lo, hi = -1, -1, -1
+	for k, c := range h {
 		n += c
-		oldest = max(oldest, age)
+		hi = max(hi, k)
 	}
 	half, seen := (n+1)/2, 0
-	for age := 0; age <= oldest; age++ {
-		if s.ages[age] == 0 {
+	for k := 0; k <= hi; k++ {
+		if h[k] == 0 {
 			continue
 		}
-		if youngest < 0 {
-			youngest = age
+		if lo < 0 {
+			lo = k
 		}
-		seen += s.ages[age]
+		seen += h[k]
 		if median < 0 && seen >= half {
-			median = age
+			median = k
 		}
 	}
-	return n, median, youngest, oldest
+	return n, median, lo, hi
 }
 
 // newSummary copies all statistics, input and output are the paths given on the command line.
@@ -327,6 +351,9 @@ func newSummary(input []string, output string, status string) summary {
 		sum.StudyDates.LastYear = max(sum.StudyDates.LastYear, y)
 	}
 
+	// study times per hour of the day
+	sum.StudyTimes = summaryTimes{ByHour: append([]int{}, s.studyHours...), Missing: s.timeMissing, Implausible: s.timeOdd}
+
 	// age
 	n, median, youngest, oldest := ageStats(s)
 	sum.Age = summaryAge{Studies: n, ByYears: map[string]int{}, Missing: s.ageMissing, Implausible: s.ageOdd}
@@ -335,6 +362,16 @@ func newSummary(input []string, output string, status string) summary {
 	}
 	for age, c := range s.ages {
 		sum.Age.ByYears[strconv.Itoa(age)] = c
+	}
+
+	// weight
+	wn, wMedian, lightest, heaviest := histStats(s.weights)
+	sum.Weight = summaryWeight{Studies: wn, ByKg: map[string]int{}, Missing: s.weightMissing, Implausible: s.weightOdd}
+	if wn > 0 {
+		sum.Weight.Median, sum.Weight.Min, sum.Weight.Max = &wMedian, &lightest, &heaviest
+	}
+	for w, c := range s.weights {
+		sum.Weight.ByKg[strconv.Itoa(w)] = c
 	}
 
 	for _, x := range []struct{ key, name string }{{"M", "male"}, {"F", "female"}, {"O", "other"}, {"", "unknown"}} {
@@ -503,6 +540,18 @@ func (sum summary) writeText(w io.Writer) error {
 		p("%s %s %d", sep, y, sum.StudyDates.ByYear[y])
 	}
 	p("\n  missing %d, implausible %d\n", sum.StudyDates.Missing, sum.StudyDates.Implausible)
+	p("study times (studies by hour):")
+	first := true
+	for h, c := range sum.StudyTimes.ByHour {
+		if c > 0 {
+			if !first {
+				p(",")
+			}
+			p(" %02d %d", h, c)
+			first = false
+		}
+	}
+	p("\n  missing %d, implausible %d\n", sum.StudyTimes.Missing, sum.StudyTimes.Implausible)
 
 	a := sum.Age
 	p("\nage at study (studies): %d with age", a.Studies)
@@ -524,6 +573,12 @@ func (sum summary) writeText(w io.Writer) error {
 		}
 		p("  by decade: %s\n", strings.Join(parts, ", "))
 	}
+	wt := sum.Weight
+	p("weight at study (studies): %d with weight", wt.Studies)
+	if wt.Median != nil {
+		p(", median %d kg, range %d-%d", *wt.Median, *wt.Min, *wt.Max)
+	}
+	p(", missing %d, implausible %d\n", wt.Missing, wt.Implausible)
 	p("sex (patients): %s\n", counts(sum.Sex))
 	p("pregnancy status (studies): %s\n", counts(sum.Pregnancy))
 	p("images per series (series): %s\n", counts(sum.ImagesPerSeries))
