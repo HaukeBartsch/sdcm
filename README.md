@@ -48,6 +48,28 @@ In this test Horos was asked to "link" to the input folder. The python script wa
 > The bash option is by far the worst-case scenario, not because of bash but because DICOM tags are extracted using repeated calls with "dcmdump". This could be improved by using dcm2json and pulling values using jq (left to the reader).
 
 
+## Output for scripts and AI agents
+
+In a terminal sdcm shows a live display for people. If stdout is not a terminal (a pipe, a redirect, or an AI agent such as Claude Code running the command) sdcm instead prints plain text without colors or redraws:
+
+- a start line, then every 10 seconds two progress lines starting with `[sdcm]` (files sorted, rate, skipped files, patients, studies, series, files per modality), so that a caller knows the run is still going,
+- a final line and a plain text summary with every modality, device, body part, clinical trial (0012) tag, study date, age, sex and pregnancy status count. Nothing is truncated.
+
+For a complete machine readable summary use `-summary json`:
+
+```bash
+sdcm -summary json -method dirs_only (input folder) (output folder) > summary.json
+```
+
+| Option | Effect |
+| --- | --- |
+| `-summary json` | JSON summary on stdout when done, progress lines go to stderr |
+| `-summary json:report.json` | JSON summary written to report.json, stdout shows the normal output |
+| `-summary text` / `-summary text:report.txt` | the plain text summary, on stdout or in a file |
+| `-quiet` | prints nothing, except a summary requested with `-summary` |
+
+The JSON summary contains `files_sorted`, `skipped` (by reason), `patients`, `studies`, `series`, `modalities` (files, series, input bytes, pixel spacing and slice thickness in mm), `devices` (manufacturer and model), `body_parts` (`null` if BodyPartExamined is not recorded), `clinical_trial_tags` (with all distinct values, up to 1,000 per tag), `study_dates`, `age_at_study`, `sex_patients`, `pregnancy_status_studies` and `images_per_series`. Set `SDCM_PROGRESS_SECONDS` to change the interval of the progress lines.
+
 ## Details
 
 Writing to disk is usually the slowest part of sorting DICOM files. To speed this up the '-method link' option will not copy the content of the input files. Instead symbolic link files (smaller) that points to each input file are created. In order to obtain a copy of the files you need to dereference each symbolic link. The 'cp' program has an option '-L' that follows symbolic links with:
@@ -300,7 +322,9 @@ OPTIONS
   -preserve
         preserves the timestamp if called with '-preserve timestamp'. This option only works together with '-method copy'
   -quiet
-        do not print anything
+        do not print anything, except a summary requested with -summary
+  -summary
+        write a summary of the sorted data when done, for scripts and language models [json|text|json:<file>|text:<file>]. Without a file the summary is written to stdout, progress lines then go to stderr. Also works with -quiet
   -thorough
         do not filter files by extension, process all files (slower)
   -verbose
@@ -316,7 +340,12 @@ ENVIRONMENT
 
         LOGFILE
                 If defined limited logs will be written to this file.
-                
+
+        SDCM_PROGRESS_SECONDS
+                Seconds between two progress reports if stdout is not a terminal (default 10).
+
+        NO_COLOR
+                If defined the live display does not use colors.
 ```
 
 ### Notes

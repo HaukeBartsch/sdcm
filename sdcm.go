@@ -1,6 +1,6 @@
 // Code written 2024 by Hauke Bartsch.
-// Use of this source code is governed by a BSD-style
-// license that can be found in the LICENSE file.
+// Use of this source code is governed by the GNU General Public License
+// version 3 (GPLv3) that can be found in the LICENSE file.
 
 package main
 
@@ -282,6 +282,8 @@ var (
 	debugFlag        bool
 	num_workers      int
 	preserveFlag     string
+	summaryFlag      string
+	statsEnabled     bool // statistics are collected for the live display, the progress lines or -summary
 )
 
 func exitGracefully(err error) {
@@ -900,7 +902,7 @@ func processDataset(dataset dicom.Dataset, path string, oOrderPath string, in_fi
 
 	// keep track of the patients, studies, series, modalities etc. for the live display
 	var fstat fileStat
-	if !quietFlag {
+	if statsEnabled {
 		fstat = newFileStat(dataset)
 	}
 
@@ -1045,7 +1047,7 @@ func processDataset(dataset dicom.Dataset, path string, oOrderPath string, in_fi
 		opfn := filepath.Dir(outputPathFileName)
 		if (len(opfn) == 0) || (opfn == ".") {
 			// error out here, empty path will not be created
-			fmt.Println(fmt.Errorf("cannot create an empty directory path with dirs_only option, please check your -folder/-format setting and include a directory + a filename (like {counter}.dcm) even if you only want to create directories"))
+			fmt.Fprintln(os.Stderr, fmt.Errorf("cannot create an empty directory path with dirs_only option, please check your -folder/-format setting and include a directory + a filename (like {counter}.dcm) even if you only want to create directories"))
 		}
 		os.MkdirAll(opfn, os.ModePerm)
 	} else {
@@ -1053,10 +1055,10 @@ func processDataset(dataset dicom.Dataset, path string, oOrderPath string, in_fi
 		exitGracefully(fmt.Errorf("unknown option \"%s\" for method flag, we support only \"copy\" (default), \"link\" and \"dirs_only\"", methodFlag))
 	}
 	if err != nil {
-		fmt.Println(err)
+		fmt.Fprintln(os.Stderr, err)
 	}
 	atomic.AddInt64(&bytesWritten, bw)
-	if !quietFlag {
+	if statsEnabled {
 		fstat.Bytes = inSize // input size, bw is 0 for -method link and dirs_only
 		fileStatsChan <- fstat
 	}
@@ -1189,7 +1191,7 @@ func walkFunc(path string, info os.FileInfo, err error) error {
 	// BenchmarkParser_NextAPI
 
 	// Parse the DICOM file
-	dataset, err := dicom.ParseFile(in_file, nil, dicom.SkipPixelData())
+	dataset, err := parseDICOMFile(in_file)
 
 	if err == nil {
 		if processDataset(dataset, path, oOrderPath, in_file, info.Size()) == nil {
@@ -1204,6 +1206,19 @@ func walkFunc(path string, info os.FileInfo, err error) error {
 	}
 
 	return nil
+}
+
+// parseDICOMFile reads a DICOM file without its pixel data. The dicom library
+// panics on some malformed files (for example a sequence that contains an
+// element that is not an item), such a panic is returned as an error so that
+// the file is skipped as unreadable instead of stopping sdcm.
+func parseDICOMFile(in_file string) (dataset dicom.Dataset, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("malformed DICOM file: %v", r)
+		}
+	}()
+	return dicom.ParseFile(in_file, nil, dicom.SkipPixelData())
 }
 
 var sizes = []string{"B", "kB", "MB", "GB", "TB", "PB", "EB"}
@@ -1536,6 +1551,16 @@ func main() {
 		fmt.Fprintf(os.Stderr, "\n\033[1mENVIRONMENT\033[0m\n\tThe following environment variables affect the execution of sdcm:\n\n")
 		fmt.Fprintf(os.Stderr, "\tSDCM_FOLDER_PATH\n\t\tThe default value for option -folder.\n\n")
 		fmt.Fprintf(os.Stderr, "\tLOGFILE\n\t\tIf defined limited logs will be written to this file.\n\n")
+		fmt.Fprintf(os.Stderr, "\tSDCM_PROGRESS_SECONDS\n\t\tSeconds between two progress reports if stdout is not a terminal (default 10).\n\n")
+		fmt.Fprintf(os.Stderr, "\tNO_COLOR\n\t\tIf defined the live display does not use colors.\n\n")
+		fmt.Fprintf(os.Stderr, "\n\033[1mOUTPUT FOR SCRIPTS AND LANGUAGE MODELS\033[0m\n")
+		fmt.Fprintf(os.Stderr, "\tIf stdout is a terminal sdcm shows a live display. Otherwise (pipe, redirect, AI agent)\n")
+		fmt.Fprintf(os.Stderr, "\tit prints two plain progress lines starting with '[sdcm]' every 10 seconds and a plain text\n")
+		fmt.Fprintf(os.Stderr, "\tsummary when done. Use '-summary json' for a complete machine readable summary on stdout\n")
+		fmt.Fprintf(os.Stderr, "\t(progress lines then go to stderr), or '-summary json:report.json' to write it to a file.\n")
+		fmt.Fprintf(os.Stderr, "\t-quiet prints nothing, except a summary that was requested with -summary.\n\n")
+		fmt.Fprintf(os.Stderr, "\tExample:\n")
+		fmt.Fprintf(os.Stderr, "\t\tsdcm -summary json -method dirs_only (input folder) (output folder) > summary.json\n\n")
 	}
 
 	log.SetFlags(log.LstdFlags | log.Lshortfile | log.Lmicroseconds)
@@ -1555,12 +1580,13 @@ func main() {
 	flag.StringVar(&outputFolderFlag, "folder", defaultFolderFormat, "specify the requested output folder path\n")
 	flag.StringVar(&outputFormatFlag, "format", defaultFolderFormat, "same as -folder\n")
 	flag.BoolVar(&verboseFlag, "verbose", false, "print more verbose output")
-	flag.BoolVar(&quietFlag, "quiet", false, "do not print anything")
+	flag.BoolVar(&quietFlag, "quiet", false, "do not print anything, except a summary requested with -summary")
 	flag.BoolVar(&thoroughFlag, "thorough", false, "do not filter files by extension, process all files (slower)")
 	flag.BoolVar(&braveFlag, "brave", false, "write files even if the output folder already exists and it is not empty")
 	flag.BoolVar(&debugFlag, "debug", false, "print verbose and add messages for skipped files")
 	flag.BoolVar(&versionFlag, "version", false, "print the version number")
 	flag.StringVar(&preserveFlag, "preserve", "", "preserves the timestamp if called with '-preserve timestamp'. This option only works together with '-method copy'")
+	flag.StringVar(&summaryFlag, "summary", "", "write a summary of the sorted data when done, for scripts and language models [json|text|json:<file>|text:<file>]. Without a file the summary is written to stdout, progress lines then go to stderr. Also works with -quiet")
 	flag.Parse()
 
 	if outputFormatFlag != defaultFolderFormat {
@@ -1612,8 +1638,20 @@ func main() {
 		quietFlag = false
 	}
 
-	if !IsTerminal(os.Stdout) {
-		quietFlag = true
+	summaryFormat, summaryFile, err := parseSummaryFlag(summaryFlag)
+	if err != nil {
+		exitGracefully(err)
+	}
+	// live display on a terminal, plain progress lines and a text summary otherwise
+	liveMode := !quietFlag && IsTerminal(os.Stdout)
+	plainMode := !quietFlag && !liveMode
+	summaryToStdout := summaryFormat != "" && summaryFile == ""
+	plainTextSummary := plainMode && !summaryToStdout
+	statsEnabled = liveMode || plainMode || summaryFormat != ""
+	// progress lines go to stderr if stdout is used for the requested summary
+	var progressOut io.Writer = os.Stdout
+	if summaryToStdout {
+		progressOut = os.Stderr
 	}
 
 	if versionFlag {
@@ -1641,7 +1679,7 @@ func main() {
 	preserve = make(map[string]bool, 0)
 	if preserveFlag != "" {
 		if methodFlag != "copy" {
-			fmt.Println("warning: preserve is only supported for method 'copy'")
+			fmt.Fprintln(os.Stderr, "warning: preserve is only supported for method 'copy'")
 		}
 		// allowed modes are timestamp
 		pieces := strings.Split(preserveFlag, ",")
@@ -1714,29 +1752,41 @@ func main() {
 		num_workers = 1
 	}
 
-	if !quietFlag {
+	if liveMode {
 		fmt.Printf("Parse %v ...\n", input)
+	} else if plainMode {
+		fmt.Fprintf(progressOut, "%ssorting %d input(s) into %s (method %s); progress every %s, a summary follows when done\n",
+			progressPrefix, len(input), output, methodFlag, progressInterval())
 	}
 
-	// live display, statistics are collected from fileStatsChan and redrawn every 250ms
+	// statistics are collected from fileStatsChan, the live display redraws every
+	// 250ms, the progress lines are written every progressInterval
 	stopDisplay := make(chan struct{})
 	displayFinished := make(chan struct{})
 	collectorFinished := make(chan struct{})
 	startTime = time.Now()
-	if !quietFlag {
+	if statsEnabled {
 		go collectStats(collectorFinished)
+	}
+	if liveMode {
 		startLiveDisplay(stopDisplay, displayFinished)
+	} else if plainMode {
+		startProgress(progressOut, progressInterval(), stopDisplay, displayFinished)
 	}
 
 	// all the work is done here
 	numFiles := sort_dicoms(input, pos_args[len(pos_args)-1])
 
-	if !quietFlag {
-		close(fileStatsChan) // no more statistics, wait for the collector and draw the final frame
+	if statsEnabled {
+		close(fileStatsChan) // no more statistics, wait for the collector
 		<-collectorFinished
+	}
+	if liveMode || plainMode { // draw the final frame or the final progress line
 		close(stopDisplay)
 		<-displayFinished
+	}
 
+	if liveMode {
 		sizeStr := ""
 		if methodFlag != "link" {
 			sizeStr = fmt.Sprintf("[%s]", FormatFileSize(float64(bytesWritten), 1000.0)) // need MB not MiB
@@ -1744,11 +1794,27 @@ func main() {
 		fmt.Printf("\033[2Kdone in %s %s\n", time.Since(startTime).Round(time.Millisecond), sizeStr)
 	}
 
-	if !quietFlag {
+	if liveMode {
 		s := "s"
 		if numFiles == 1 {
 			s = ""
 		}
 		fmt_local.Printf("\033[2K✓ sorted %d file%s [%d non-DICOM files ignored or filtered]\n", numFiles, s, counterError)
+	}
+
+	// the plain text summary if stdout is not a terminal, and the summary requested with -summary
+	if plainTextSummary || summaryFormat != "" {
+		sum := newSummary(input, output, "done")
+		if plainTextSummary {
+			fmt.Println()
+			if err := sum.writeText(os.Stdout); err != nil {
+				exitGracefully(err)
+			}
+		}
+		if summaryFormat != "" {
+			if err := writeSummary(sum, summaryFormat, summaryFile); err != nil {
+				exitGracefully(err)
+			}
+		}
 	}
 }

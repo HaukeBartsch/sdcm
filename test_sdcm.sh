@@ -906,6 +906,49 @@ test_group_element() {
   fi
 }
 
+# ---- 32. output for scripts and language models ---------------------------
+test_summary() {
+  section "32. -summary and plain output without a terminal"
+  local out err rc
+
+  # -summary json: valid JSON on stdout, progress lines on stderr
+  out=$("$SDCM_BIN" -summary json -method dirs_only "$SMALL_DATA" "$BASE_TMP/out32a" 2>"$BASE_TMP/err32a")
+  rc=$?
+  if [ $rc -eq 0 ] && echo "$out" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["files_sorted"] > 0 and d["status"] == "done"'; then
+    pass "-summary json writes valid JSON to stdout ($(echo "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["files_sorted"])') files)"
+  else
+    fail "-summary json did not produce valid JSON (rc=$rc)"
+  fi
+  if grep -q '^\[sdcm\] finished' "$BASE_TMP/err32a"; then
+    pass "-summary json writes the progress lines to stderr"
+  else
+    fail "progress lines missing on stderr: $(cat "$BASE_TMP/err32a")"
+  fi
+
+  # without a terminal and without -summary: progress lines and a plain text summary, no escape codes
+  out=$("$SDCM_BIN" -method dirs_only "$SMALL_DATA" "$BASE_TMP/out32b" 2>&1)
+  if echo "$out" | grep -q '^SDCM SUMMARY' && echo "$out" | grep -q '^\[sdcm\] sorting' && ! printf '%s' "$out" | grep -q $'\033'; then
+    pass "plain progress and text summary without a terminal, no escape codes"
+  else
+    fail "plain output without a terminal is missing or contains escape codes"
+  fi
+
+  # -quiet with -summary json:<file>: nothing on stdout, the file has the summary
+  out=$("$SDCM_BIN" -quiet -summary "json:$BASE_TMP/summary32.json" -method dirs_only "$SMALL_DATA" "$BASE_TMP/out32c" 2>&1)
+  if [ -z "$out" ] && python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$BASE_TMP/summary32.json"; then
+    pass "-quiet -summary json:<file> prints nothing and writes the file"
+  else
+    fail "-quiet -summary json:<file> failed: $out"
+  fi
+
+  # an unknown format is an error
+  if "$SDCM_BIN" -summary xml "$SMALL_DATA" "$BASE_TMP/out32d" >/dev/null 2>&1; then
+    fail "-summary xml should exit non-zero"
+  else
+    pass "-summary with an unknown format exits non-zero"
+  fi
+}
+
 # =============================================================================
 # MAIN
 # =============================================================================
@@ -947,6 +990,7 @@ test_output_zip
 test_dirs_only_trailing_slash
 test_filter_index
 test_group_element
+test_summary
 
 # ---- full tests (optional) ------------------------------------------------
 if [ "$RUN_FULL" = "full" ]; then

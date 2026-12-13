@@ -1,9 +1,9 @@
 // Code written 2024 by Hauke Bartsch.
-// Use of this source code is governed by a BSD-style
-// license that can be found in the LICENSE file.
+// Use of this source code is governed by the GNU General Public License
+// version 3 (GPLv3) that can be found in the LICENSE file.
 
-// Live terminal display shown while sdcm sorts files. All statistics are
-// collected only if output goes to a terminal (quietFlag is false).
+// Live terminal display shown while sdcm sorts files. Statistics are collected
+// only if they are shown (live display, progress lines or -summary).
 
 package main
 
@@ -104,6 +104,8 @@ type scanStats struct {
 	seriesModality map[string]string              // modality of the first file of a series
 	modSeries      map[string]int                 // number of series per modality
 	devName        map[string]string              // display name per device key (first spelling seen)
+	devMaker       map[string]string              // manufacturer per device key (first spelling seen)
+	devModel       map[string]string              // model name per device key (first spelling seen)
 	devSeries      map[string]int                 // number of series per device
 	devFiles       map[string]int                 // number of files per device
 	modFiles       map[string]int                 // number of files per modality
@@ -219,6 +221,8 @@ func newScanStats() *scanStats {
 		seriesModality: map[string]string{},
 		modSeries:      map[string]int{},
 		devName:        map[string]string{},
+		devMaker:       map[string]string{},
+		devModel:       map[string]string{},
 		devSeries:      map[string]int{},
 		devFiles:       map[string]int{},
 		modFiles:       map[string]int{},
@@ -373,6 +377,8 @@ func (s *scanStats) add(f fileStat) {
 			name = "(no manufacturer)"
 		}
 		s.devName[dev] = name
+		s.devMaker[dev] = strings.TrimSpace(f.Manufacturer)
+		s.devModel[dev] = strings.TrimSpace(f.ModelName)
 	}
 	if !ok { // first file of this series
 		s.devSeries[dev]++
@@ -1233,9 +1239,10 @@ type tagChartRow struct {
 // charts. The live display draws the charts after the stats lock is released,
 // so the charts must not read the maps of scanStats directly.
 type tagColumnData struct {
-	nSeries int
-	body    []tagChartRow
-	trial   []tagChartRow
+	nSeries       int
+	body          []tagChartRow
+	trial         []tagChartRow
+	trialElements []uint16 // elements of the trial rows
 }
 
 // newTagColumnData copies the rows of both charts from s, the caller must hold s.mu.
@@ -1292,7 +1299,7 @@ func newTagColumnData(s *scanStats) tagColumnData {
 		}
 		trial = append(trial, r)
 	}
-	return tagColumnData{nSeries: nSeries, body: body, trial: trial}
+	return tagColumnData{nSeries: nSeries, body: body, trial: trial, trialElements: elements}
 }
 
 // tagColumn draws the body part chart above the clinical trial chart, it is
@@ -1411,27 +1418,9 @@ func deviceTagPanels(s *scanStats, width int) []panel {
 
 // agePanel draws the number of studies per patient age in years.
 func agePanel(s *scanStats, width int) []string {
-	n, oldest := 0, 0
-	for age, c := range s.ages {
-		n += c
-		oldest = max(oldest, age)
-	}
+	n, median, youngest, oldest := ageStats(s)
 	header := label("Age") + fmt_local.Sprintf("%d studies", n)
 	if n > 0 {
-		// median, youngest and oldest
-		half, seen, median, youngest := (n+1)/2, 0, -1, -1
-		for age := 0; age <= oldest; age++ {
-			if s.ages[age] == 0 {
-				continue
-			}
-			if youngest < 0 {
-				youngest = age
-			}
-			seen += s.ages[age]
-			if median < 0 && seen >= half {
-				median = age
-			}
-		}
 		header += paint("90", fmt.Sprintf(" · median %d (%d–%d) years", median, youngest, oldest))
 	}
 	if s.ageMissing > 0 {
