@@ -1,5 +1,7 @@
 # SDCM - sort dicom files into folders
 
+[![RRID](https://img.shields.io/badge/RRID-SCR__029458-blue)](https://scicrunch.org/resolver/RRID:SCR_029458)
+
 DICOM is a medical image data exchange format that uses a hierarchical meta-tag structure (Patient/Study/Series/Image). Use sdcm to create a directory structure that follows the meta-data structure.
 
 ![example run](https://github.com/HaukeBartsch/sdcm/raw/main/images/sdcm.gif)
