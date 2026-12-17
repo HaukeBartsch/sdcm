@@ -949,6 +949,170 @@ test_summary() {
   fi
 }
 
+# ---- 33. archive folder in the -folder template ---------------------------
+# count_entries <archive>...: number of file entries (no folders) in zip/tar/tar.gz archives
+count_entries() {
+  local a n=0 c
+  for a in "$@"; do
+    case "$a" in
+      *.zip) c=$(zipinfo -1 "$a" 2>/dev/null | grep -vc '/$' || true) ;;
+      *) c=$(tar tf "$a" 2>/dev/null | grep -vc '/$' || true) ;;
+    esac
+    n=$((n + c))
+  done
+  echo "$n"
+}
+
+test_archive_folder() {
+  section "33. archive folder in the -folder template"
+  local out rc n archives
+
+  # 33a. the README example (without the MR filter): one zip per study at depth 3, entries keep the folders after the zip
+  local o="$BASE_TMP/out33a"
+  out=$("$SDCM_BIN" -quiet -cpus 8 -folder 'ProjectX/sub-{PatientID}/ses-{StudyDate}.zip/{SeriesNumber}_{SeriesDescription}_{PixelSpacing[0]}/{Modality}_{counter}.dcm' "$SMALL_DATA" "$o" 2>&1) && rc=0 || rc=$?
+  archives=$(find "$o" -type f)
+  if [ $rc -eq 0 ] && [ -n "$archives" ] && ! echo "$archives" | grep -qv '^'"$o"'/ProjectX/sub-[^/]*/ses-[^/]*\.zip$'; then
+    pass "zip archives are at ProjectX/sub-*/ses-*.zip ($(echo "$archives" | wc -l | tr -d ' ') archives, no other files)"
+  else
+    fail "unexpected output for archive folder (rc=$rc): $(echo "$archives" | head -3) $out"
+  fi
+  n=$(count_entries $archives)
+  if [ "$n" -eq "$SMALL_COUNT" ]; then
+    pass "-cpus 8: all $n input files are entries in the archives"
+  else
+    fail "archives contain $n entries, expected $SMALL_COUNT"
+  fi
+  local entries
+  entries=$(zipinfo -1 $(echo "$archives" | head -1) 2>/dev/null || true)
+  if echo "$entries" | grep -qE '^[^/]+/[A-Z]{2,4}_[0-9]{6}\.dcm$'; then
+    pass "entry names are <series folder>/<file name>"
+  else
+    fail "unexpected entry names: $(echo "$entries" | head -3)"
+  fi
+  if unzip -v $(echo "$archives" | head -1) | grep -q ' Defl'; then
+    fail "zip entries are compressed, expected stored"
+  else
+    pass "zip entries are stored without compression"
+  fi
+  if unzip -tq $(echo "$archives" | head -1) >/dev/null 2>&1; then
+    pass "unzip -t reports no errors"
+  else
+    fail "unzip -t reports errors"
+  fi
+
+  # 33b. tar and tar.gz archive folders
+  "$SDCM_BIN" -quiet -folder '{PatientID}/{StudyDate}.tar.gz/{SeriesNumber}/{counter}.dcm' "$SMALL_DATA" "$BASE_TMP/out33b" >/dev/null 2>&1 || true
+  archives=$(find "$BASE_TMP/out33b" -type f -name '*.tar.gz')
+  n=$(count_entries $archives)
+  if [ -n "$archives" ] && [ "$n" -eq "$SMALL_COUNT" ] && tar tzf $(echo "$archives" | head -1) >/dev/null 2>&1; then
+    pass ".tar.gz archive folder: $(echo "$archives" | wc -l | tr -d ' ') archives with $n entries, readable with tar tzf"
+  else
+    fail ".tar.gz archive folder: $n entries in $(echo "$archives" | wc -l | tr -d ' ') archives"
+  fi
+  "$SDCM_BIN" -quiet -folder '{PatientID}.tar/{SeriesNumber}/{counter}.dcm' "$SMALL_DATA" "$BASE_TMP/out33b2" >/dev/null 2>&1 || true
+  archives=$(find "$BASE_TMP/out33b2" -type f -name '*.tar')
+  n=$(count_entries $archives)
+  if [ -n "$archives" ] && [ "$n" -eq "$SMALL_COUNT" ]; then
+    pass ".tar archive folder: $n entries"
+  else
+    fail ".tar archive folder: $n entries"
+  fi
+
+  # 33c. an empty tag value in the archive name gives ___.zip and ___.tar.gz
+  "$SDCM_BIN" -quiet -folder '{PatientID}/{ImageType[5]}.zip/{counter}.dcm' "$SMALL_DATA" "$BASE_TMP/out33c" >/dev/null 2>&1 || true
+  "$SDCM_BIN" -quiet -folder '{PatientID}/{ImageType[5]}.tar.gz/{counter}.dcm' "$SMALL_DATA" "$BASE_TMP/out33c2" >/dev/null 2>&1 || true
+  if [ -n "$(find "$BASE_TMP/out33c" -name '___.zip')" ] && [ -z "$(find "$BASE_TMP/out33c" -name '.zip')" ] \
+     && [ -n "$(find "$BASE_TMP/out33c2" -name '___.tar.gz')" ] && [ -z "$(find "$BASE_TMP/out33c2" -name '.tar.gz')" ]; then
+    pass "empty archive names become ___.zip and ___.tar.gz"
+  else
+    fail "empty archive names: $(find "$BASE_TMP/out33c" "$BASE_TMP/out33c2" -type f | head -3)"
+  fi
+
+  # 33d. few open archives: archives are closed and reopened, no entry is lost
+  SDCM_MAX_OPEN_ARCHIVES=1 "$SDCM_BIN" -quiet -cpus 8 -folder '{PatientID}/{SeriesInstanceUID}.zip/{counter}.dcm' "$SMALL_DATA" "$BASE_TMP/out33d" >/dev/null 2>&1 || true
+  SDCM_MAX_OPEN_ARCHIVES=1 "$SDCM_BIN" -quiet -cpus 8 -folder '{PatientID}/{SeriesInstanceUID}.tar.gz/{counter}.dcm' "$SMALL_DATA" "$BASE_TMP/out33d2" >/dev/null 2>&1 || true
+  local nz nt bad=0 a
+  nz=$(count_entries $(find "$BASE_TMP/out33d" -type f))
+  nt=$(count_entries $(find "$BASE_TMP/out33d2" -type f))
+  for a in $(find "$BASE_TMP/out33d" -type f); do unzip -tq "$a" >/dev/null 2>&1 || bad=$((bad+1)); done
+  if [ "$nz" -eq "$SMALL_COUNT" ] && [ "$nt" -eq "$SMALL_COUNT" ] && [ $bad -eq 0 ] && [ -z "$(find "$BASE_TMP/out33d" "$BASE_TMP/out33d2" -name '*.tmp')" ]; then
+    pass "SDCM_MAX_OPEN_ARCHIVES=1: zip $nz and tar.gz $nt entries, all archives valid"
+  else
+    fail "SDCM_MAX_OPEN_ARCHIVES=1: zip $nz, tar.gz $nt entries (expected $SMALL_COUNT), $bad broken zips"
+  fi
+
+  # 33e. -method link copies the files into the archive and warns
+  out=$("$SDCM_BIN" -quiet -method link -folder '{PatientID}.zip/{counter}.dcm' "$SMALL_DATA" "$BASE_TMP/out33e" 2>&1) || true
+  n=$(count_entries $(find "$BASE_TMP/out33e" -type f -name '*.zip'))
+  if echo "$out" | grep -q 'Reverting to "copy"' && [ "$n" -eq "$SMALL_COUNT" ] && [ -z "$(find "$BASE_TMP/out33e" -type l)" ]; then
+    pass "-method link: warning, $n files copied into the archives"
+  else
+    fail "-method link with archive folder: $n entries, output: $out"
+  fi
+
+  # 33f. -method dirs_only writes only folder entries into the archives
+  "$SDCM_BIN" -quiet -method dirs_only -folder '{PatientID}.zip/{SeriesNumber}/' "$SMALL_DATA" "$BASE_TMP/out33f" >/dev/null 2>&1 || true
+  archives=$(find "$BASE_TMP/out33f" -type f -name '*.zip')
+  entries=$(zipinfo -1 $(echo "$archives" | head -1) 2>/dev/null || true)
+  if [ -n "$archives" ] && [ "$(count_entries $archives)" -eq 0 ] && echo "$entries" | grep -q '/$'; then
+    pass "-method dirs_only: archives contain only folder entries"
+  else
+    fail "-method dirs_only with archive folder: $(count_entries $archives) file entries"
+  fi
+
+  # 33g. -brave into an existing output adds the files to the existing archives
+  "$SDCM_BIN" -quiet -brave -folder 'ProjectX/sub-{PatientID}/ses-{StudyDate}.zip/{SeriesNumber}_{SeriesDescription}_{PixelSpacing[0]}/{Modality}_{counter}.dcm' "$SMALL_DATA" "$o" >/dev/null 2>&1 || true
+  n=$(count_entries $(find "$o" -type f -name '*.zip'))
+  entries=$(for a in $(find "$o" -type f -name '*.zip'); do zipinfo -1 "$a"; done 2>/dev/null || true)
+  if [ "$n" -eq $((2 * SMALL_COUNT)) ] && echo "$entries" | grep -q '_001\.dcm$'; then
+    pass "-brave adds the files to existing archives, duplicate names get _001 ($n entries)"
+  else
+    fail "-brave with existing archives: $n entries, expected $((2 * SMALL_COUNT))"
+  fi
+
+  # 33h. startup errors
+  out=$("$SDCM_BIN" -folder 'a.zip/{PatientID}.tar/{counter}.dcm' "$SMALL_DATA" "$BASE_TMP/out33h" 2>&1) && rc=0 || rc=$?
+  if [ $rc -ne 0 ] && echo "$out" | grep -q 'more than one archive folder'; then
+    pass "two archive folders exit non-zero"
+  else
+    fail "two archive folders should exit non-zero (rc=$rc): $out"
+  fi
+  out=$("$SDCM_BIN" -folder '{PatientID}.zip/{counter}.dcm' "$SMALL_DATA" "$BASE_TMP/out33h.zip" 2>&1) && rc=0 || rc=$?
+  if [ $rc -ne 0 ] && [ ! -e "$BASE_TMP/out33h.zip" ]; then
+    pass "archive folder with an archive as output exits non-zero"
+  else
+    fail "archive folder with an archive as output should exit non-zero (rc=$rc): $out"
+  fi
+
+  # 33i. the file name is not an archive
+  "$SDCM_BIN" -quiet -folder '{PatientID}/{counter}.zip' "$SMALL_DATA" "$BASE_TMP/out33i" >/dev/null 2>&1 || true
+  if [ "$(find "$BASE_TMP/out33i" -type f -name '*.zip' | wc -l | tr -d ' ')" -eq "$SMALL_COUNT" ] && ! unzip -tq "$(find "$BASE_TMP/out33i" -type f | head -1)" >/dev/null 2>&1; then
+    pass "a file name ending in .zip is a copy of the DICOM file, not an archive"
+  else
+    fail "file name ending in .zip was not written as a plain file"
+  fi
+}
+
+# ---- 34. bzip2 output is written as tar -----------------------------------
+test_bzip2_output() {
+  section "34. .tar.bz2 output is written as .tar"
+  local out
+  mkdir -p "$BASE_TMP/out34"
+  out=$("$SDCM_BIN" -quiet "$SMALL_DATA" "$BASE_TMP/out34/output.tar.bz2" 2>&1) || true
+  if [ -f "$BASE_TMP/out34/output.tar" ] && [ ! -e "$BASE_TMP/out34/output.tar.bz2" ] && echo "$out" | grep -q 'bzip2 output is not supported' \
+     && [ "$(count_entries "$BASE_TMP/out34/output.tar")" -eq "$SMALL_COUNT" ]; then
+    pass "output.tar.bz2 is written as output.tar with a warning"
+  else
+    fail "bzip2 output: $(ls "$BASE_TMP/out34" 2>&1) $out"
+  fi
+  out=$("$SDCM_BIN" -quiet -folder '{PatientID}.tbz2/{counter}.dcm' "$SMALL_DATA" "$BASE_TMP/out34b" 2>&1) || true
+  if [ -n "$(find "$BASE_TMP/out34b" -name '*.tar')" ] && [ -z "$(find "$BASE_TMP/out34b" -name '*.tbz2')" ] && echo "$out" | grep -q 'bzip2 output is not supported'; then
+    pass "archive folder {PatientID}.tbz2 is written as .tar with a warning"
+  else
+    fail "bzip2 archive folder: $(find "$BASE_TMP/out34b" -type f | head -3) $out"
+  fi
+}
+
 # =============================================================================
 # MAIN
 # =============================================================================
@@ -991,6 +1155,8 @@ test_dirs_only_trailing_slash
 test_filter_index
 test_group_element
 test_summary
+test_archive_folder
+test_bzip2_output
 
 # ---- full tests (optional) ------------------------------------------------
 if [ "$RUN_FULL" = "full" ]; then

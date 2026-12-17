@@ -183,6 +183,29 @@ Tags can also be specified by their group and element numbers (hexadecimal). Thi
 sdcm -folder "{0010,0020}/{(0008,0060)}_{0020,0011}/{0008,0008[2]==AXIAL}_{counter}.dcm" <input folder> <output folder>
 ```
 
+### Archives inside the folder structure
+
+A folder of the -folder path that ends with an archive extension (.zip, .tar, .tar.gz, .tgz) is written as an archive file. Everything after that folder is stored inside the archive. This creates one zip file per study, with a folder per series inside each zip:
+
+```bash
+sdcm -folder "ProjectX/sub-{PatientID}/ses-{StudyDate}.zip/{SeriesNumber}_{SeriesDescription}_{PixelSpacing[0]}/{Modality==^MR$}_{counter}.dcm" \
+     <input folder> <output folder>
+```
+
+```
+<output folder>/ProjectX/sub-12345/ses-20240312.zip
+    003_T1_0.9375/MR_000017.dcm   (entry inside the zip)
+```
+
+- Only the text of the template decides, a tag value like "x.zip" does not create an archive.
+- The file name is never an archive. "{PatientID}/{counter}.zip" writes DICOM files with a .zip extension.
+- Only one folder of the path can be an archive, and not if the output is an archive already (`sdcm in out.zip`).
+- An empty archive name keeps its extension ("{StudyDate}.zip" becomes "\_\_\_.zip").
+- Files inside an archive are always copied, "-method link" is changed to "copy". With "-method dirs_only" the archives contain only the folders.
+- Zip archives store the files without compression, DICOM files compress little and storing is much faster. Use .tar.gz for compressed archives.
+- A .tar.bz2 or .tbz2 archive is written as an uncompressed .tar, Go cannot write bzip2. Reading .tar.bz2 input works.
+- Like files, entries with the same name get a number added ("MR\_000017\_001.dcm"). With -brave, files are added to archives that exist already.
+
 
 ### Install on MacOS
 
@@ -295,15 +318,22 @@ ARCHIVE SUPPORT
         Input and output paths ending with a recognized archive extension
         are handled automatically. Supported formats:
 
-        .zip       ZIP archive
-        .tar       Plain tar archive
+        .zip               ZIP archive, files are stored without compression
+        .tar               Plain tar archive
         .tar.gz or .tgz    Gzip-compressed tar archive
-        .tar.bz2 or .tbz2  Bzip2-compressed tar archive
+        .tar.bz2 or .tbz2  Bzip2-compressed tar archive, input only. Output is written as .tar
 
         Examples:
                 sdcm input.zip output_folder
                 sdcm input_folder output.zip
                 sdcm input.zip output.tar.gz
+
+        A folder of the -folder path that ends with an archive extension is written as an archive file.
+        The folders and file after it are stored inside that archive. The file name itself is never an
+        archive, and only one folder may be an archive. Files inside an archive are always copied.
+
+        Example (one zip file per study):
+                sdcm -folder "ProjectX/sub-{PatientID}/ses-{StudyDate}.zip/{SeriesNumber}_{SeriesDescription}/{Modality}_{counter}.dcm" (input folder) (output folder)
 
 
 OPTIONS
@@ -387,6 +417,8 @@ procedure of your DICOM data. Fix that anonymization process and start again.
 The output folder does not contain DICOM files? Using "-method link" the output folder will contain pointer files (symbolic links) only. Only on the same system you can use these output files directly. If you are planning to send the DICOM files to another system use "-method copy". Or, link and resolves the symbolic links (e.g. 'cp -Lr' above).
 
 Copies of DICOM files can appear in the input directories. For example a file A.dcm might have a A.dcm.bak file next to it with some tags changed. Copies of files can also appear if you use a '-folder' option that generates the same name for different input files. SDCM will try to resolve this by making the output file names unique (adding _001 etc.). You can show a message with -verbose for such copies.
+
+The live display shows empty boxes (`□`) at the end of bars and in charts? The font of your terminal has no glyphs for the Unicode block elements. This happens for example with Courier New, the default font of PuTTY on Windows. Switch to a font such as Cascadia Mono or DejaVu Sans Mono (PuTTY: Window → Appearance → Font). The outlined boxes in the 'Workers' line are intended, they show idle workers.
 
 ### Basic application testing
 

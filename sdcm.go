@@ -20,7 +20,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"flag"
@@ -63,8 +62,7 @@ var InputDataPath string
 var startTime time.Time
 var spinner_c int = 0
 var spinner = []string{"⣾ ", "⣽ ", "⣻ ", "⢿ ", "⡿ ", "⣟ ", "⣯ ", "⣷ "}
-var output string = ""                  // the output folder, variable is global so we can check if we are still inside
-var archiveWriterInstance archiveWriter // archive writer for archive output (nil when not using archive output)
+var output string = "" // the output folder, variable is global so we can check if we are still inside
 
 // TagReplacementTupel holds one parsed placeholder of the -folder template, for example
 // "{PatientID}", "{PixelSpacing[0]}", "{ImageType[2]==AXIAL}" or "{0010,0020}".
@@ -596,227 +594,6 @@ func extractTar(r io.Reader, tempDir string) (string, error) {
 	return tempDir, nil
 }
 
-// archiveWriter defines the interface for writing files into various archive formats.
-type archiveWriter interface {
-	// WriteFile adds a file to the archive.
-	// name is the path within the archive (e.g., "PatientID/StudyDate/...").
-	// src is the local file path to read from.
-	WriteFile(name string, src string) (int64, error)
-	// Close finalizes and writes the archive footer.
-	Close() error
-}
-
-// zipArchiveWriter implements archiveWriter for zip format.
-type zipArchiveWriter struct {
-	mu sync.Mutex
-	w  *zip.Writer
-	f  *os.File
-}
-
-func newZipArchiveWriter(path string) (*zipArchiveWriter, error) {
-	f, err := os.Create(path)
-	if err != nil {
-		return nil, err
-	}
-	return &zipArchiveWriter{w: zip.NewWriter(f), f: f}, nil
-}
-
-func (z *zipArchiveWriter) WriteFile(name string, src string) (int64, error) {
-	z.mu.Lock()
-	defer z.mu.Unlock()
-	file, err := os.Open(src)
-	if err != nil {
-		return 0, err
-	}
-	defer file.Close()
-
-	w, err := z.w.Create(name)
-	if err != nil {
-		return 0, err
-	}
-	bw, err := io.Copy(w, file)
-	return bw, err
-}
-
-func (z *zipArchiveWriter) Close() error {
-	err := z.w.Close()
-	if cerr := z.f.Close(); cerr != nil && err == nil {
-		err = cerr
-	}
-	return err
-}
-
-// tarArchiveWriter implements archiveWriter for plain tar format.
-type tarArchiveWriter struct {
-	mu sync.Mutex
-	w  *tar.Writer
-	f  *os.File
-}
-
-func newTarArchiveWriter(path string) (*tarArchiveWriter, error) {
-	f, err := os.Create(path)
-	if err != nil {
-		return nil, err
-	}
-	return &tarArchiveWriter{w: tar.NewWriter(f), f: f}, nil
-}
-
-func (t *tarArchiveWriter) WriteFile(name string, src string) (int64, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	file, err := os.Open(src)
-	if err != nil {
-		return 0, err
-	}
-	defer file.Close()
-
-	info, err := file.Stat()
-	if err != nil {
-		return 0, err
-	}
-
-	header := &tar.Header{
-		Name:    name,
-		Size:    info.Size(),
-		Mode:    int64(info.Mode()),
-		ModTime: info.ModTime(),
-	}
-	if err := t.w.WriteHeader(header); err != nil {
-		return 0, err
-	}
-	bw, err := io.Copy(t.w, file)
-	return bw, err
-}
-
-func (t *tarArchiveWriter) Close() error {
-	err := t.w.Close()
-	if cerr := t.f.Close(); cerr != nil && err == nil {
-		err = cerr
-	}
-	return err
-}
-
-// tarGzipArchiveWriter implements archiveWriter for tar.gz format.
-type tarGzipArchiveWriter struct {
-	mu sync.Mutex
-	w  *tar.Writer
-	g  *gzip.Writer
-	f  *os.File
-}
-
-func newTarGzipArchiveWriter(path string) (*tarGzipArchiveWriter, error) {
-	f, err := os.Create(path)
-	if err != nil {
-		return nil, err
-	}
-	g := gzip.NewWriter(f)
-	return &tarGzipArchiveWriter{w: tar.NewWriter(g), g: g, f: f}, nil
-}
-
-func (t *tarGzipArchiveWriter) WriteFile(name string, src string) (int64, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	file, err := os.Open(src)
-	if err != nil {
-		return 0, err
-	}
-	defer file.Close()
-
-	info, err := file.Stat()
-	if err != nil {
-		return 0, err
-	}
-
-	header := &tar.Header{
-		Name:    name,
-		Size:    info.Size(),
-		Mode:    int64(info.Mode()),
-		ModTime: info.ModTime(),
-	}
-	if err := t.w.WriteHeader(header); err != nil {
-		return 0, err
-	}
-	bw, err := io.Copy(t.w, file)
-	return bw, err
-}
-
-func (t *tarGzipArchiveWriter) Close() error {
-	err := t.w.Close()
-	if gerr := t.g.Close(); err == nil {
-		err = gerr
-	}
-	if cerr := t.f.Close(); err == nil {
-		err = cerr
-	}
-	return err
-}
-
-// tarBzip2ArchiveWriter implements archiveWriter for tar.bz2 format.
-type tarBzip2ArchiveWriter struct {
-	mu sync.Mutex
-	w  *tar.Writer
-	f  *os.File
-}
-
-func newTarBzip2ArchiveWriter(path string) (*tarBzip2ArchiveWriter, error) {
-	f, err := os.Create(path)
-	if err != nil {
-		return nil, err
-	}
-	return &tarBzip2ArchiveWriter{w: tar.NewWriter(f), f: f}, nil
-}
-
-func (t *tarBzip2ArchiveWriter) WriteFile(name string, src string) (int64, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	file, err := os.Open(src)
-	if err != nil {
-		return 0, err
-	}
-	defer file.Close()
-
-	info, err := file.Stat()
-	if err != nil {
-		return 0, err
-	}
-
-	header := &tar.Header{
-		Name:    name,
-		Size:    info.Size(),
-		Mode:    int64(info.Mode()),
-		ModTime: info.ModTime(),
-	}
-	if err := t.w.WriteHeader(header); err != nil {
-		return 0, err
-	}
-	bw, err := io.Copy(t.w, file)
-	return bw, err
-}
-
-func (t *tarBzip2ArchiveWriter) Close() error {
-	err := t.w.Close()
-	if cerr := t.f.Close(); err == nil {
-		err = cerr
-	}
-	return err
-}
-
-// createArchiveWriter creates an archiveWriter based on the output path extension.
-func createArchiveWriter(path string) (archiveWriter, error) {
-	switch getArchiveType(path) {
-	case "zip":
-		return newZipArchiveWriter(path)
-	case "tar":
-		return newTarArchiveWriter(path)
-	case "tar.gz", "tgz":
-		return newTarGzipArchiveWriter(path)
-	case "tar.bz2", "tbz2":
-		return newTarBzip2ArchiveWriter(path)
-	default:
-		return nil, fmt.Errorf("unsupported archive type for output: %s", path)
-	}
-}
-
 // ---------------------------------------------------------------------------
 // End of archive support helpers
 // ---------------------------------------------------------------------------
@@ -911,20 +688,30 @@ func processDataset(dataset dicom.Dataset, path string, oOrderPath string, in_fi
 	pps = strings.Replace(pps, "{counter}", fmt.Sprintf("%06d", fileIndex), -1)
 	pps = strings.Replace(pps, " ", "-", -1) // remove spaces
 
-	pathPieces, emptyParts := splitPath(pps)
+	// With an archive folder in the template ("ses-{StudyDate}.zip/...") the path up to
+	// the archive folder is created on disk, the rest is the entry name in the archive.
+	var pathPieces, entryPieces []string
+	var emptyParts int
+	if archiveLevel >= 0 {
+		// tag values cannot contain a '/', the archive folder is at the same position as in the template
+		folders := strings.Split(filepath.ToSlash(pps), "/")
+		var n1, n2 int
+		pathPieces, n1 = splitArchivePath(strings.Join(folders[:archiveLevel+1], "/"))
+		entryPieces, n2 = splitPath(strings.Join(folders[archiveLevel+1:], "/"))
+		emptyParts = n1 + n2
+	} else {
+		pathPieces, emptyParts = splitPath(pps)
+	}
 	if emptyParts > 0 {
 		atomic.AddInt32(&emptyTagFiles, 1)
 	}
-	var fname string
-	var outputPath string
 	var outputPathFileName string
+	var archiveFile string // the archive this file is written into, "" if it is written into a folder
 
-	// When writing to an archive, skip filesystem directory creation.
-	// The archive writer handles writing files directly.
 	if isArchiveFile(output) {
-		fname = pathPieces[len(pathPieces)-1]
-		outputPath = ""
-		outputPathFileName = ""
+		// the output is an archive, the whole path is the entry name
+		archiveFile = output
+		entryPieces = pathPieces
 	} else {
 		piece := 0
 		oOrderPatientPath := oOrderPath
@@ -941,9 +728,8 @@ func processDataset(dataset dicom.Dataset, path string, oOrderPath string, in_fi
 			}
 			piece = piece + 1
 		}
-		fname = pathPieces[len(pathPieces)-1]
-		outputPath = oOrderPatientPath
-		outputPathFileName = fmt.Sprintf("%s/%s", outputPath, fname)
+		fname := pathPieces[len(pathPieces)-1]
+		outputPathFileName = fmt.Sprintf("%s/%s", oOrderPatientPath, fname)
 		// If the file name exists already a _001 suffix is added when the file is
 		// created (createUnique), the suffix does not change the directory.
 		// Check if outputPathFileName is still part of the output folder.
@@ -962,45 +748,36 @@ func processDataset(dataset dicom.Dataset, path string, oOrderPath string, in_fi
 		if absOutputPathFileName != output && !strings.HasPrefix(absOutputPathFileName, outputPrefix) {
 			exitGracefully(fmt.Errorf("operation not allowed, output file path \"%s\" would be outside the output folder \"%s\"", absOutputPathFileName, output))
 		}
+		if archiveLevel >= 0 {
+			archiveFile = absOutputPathFileName // the registry knows each archive by its absolute path
+		}
 	}
 
 	var bw int64 = 0
 	err = nil
-	// Handle archive output before methodFlag checks.
-	// The archive output branch is in the else-if chain, but when methodFlag == "copy"
-	// (the default), the first if block is entered and the else-if chain is skipped.
-	if isArchiveFile(output) {
-		if archiveWriterInstance != nil {
-			archivePath := strings.Join(pathPieces[:len(pathPieces)-1], string(filepath.Separator))
-			fname := pathPieces[len(pathPieces)-1]
-			if archivePath != "" {
-				archivePath = archivePath + string(filepath.Separator) + fname
-			}
-			abw, err := archiveWriterInstance.WriteFile(archivePath, in_file)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Warning: could not write %s to archive: %s\n", fname, err)
-			} else {
-				bw += abw
-			}
+	if archiveFile != "" {
+		// files inside an archive are always copied (-method link is changed to copy in main),
+		// -method dirs_only writes only the folders
+		bw, err = writeArchiveEntry(archiveFile, entryPieces, in_file)
+		if errors.Is(err, errArchiveUnusable) {
+			err = nil // reported once when the archive could not be opened
+		} else if err != nil {
+			err = fmt.Errorf("Warning: could not write %s to archive %s: %w", in_file, archiveFile, err)
 		}
-	}
-	if methodFlag == "copy" {
-		// Skip copy when writing to an archive — the archive writer handles it.
-		if !isArchiveFile(output) {
-			outputPathFileName, err = createUnique(outputPathFileName, func(p string) error {
-				var e error
-				bw, e = copyFileContents(in_file, p)
-				return e
-			})
-			// if we really copy the file we can also check for preserve
-			_, ok := preserve["timestamp"]
-			if ok {
-				t, err := times.Stat(in_file)
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "error, could not stat the output file")
-				} else {
-					os.Chtimes(outputPathFileName, t.AccessTime(), t.ModTime())
-				}
+	} else if methodFlag == "copy" {
+		outputPathFileName, err = createUnique(outputPathFileName, func(p string) error {
+			var e error
+			bw, e = copyFileContents(in_file, p)
+			return e
+		})
+		// if we really copy the file we can also check for preserve
+		_, ok := preserve["timestamp"]
+		if ok {
+			t, err := times.Stat(in_file)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error, could not stat the output file")
+			} else {
+				os.Chtimes(outputPathFileName, t.AccessTime(), t.ModTime())
 			}
 		}
 	} else if methodFlag == "link" {
@@ -1242,19 +1019,16 @@ func FormatFileSize(s float64, base float64) string {
 func sort_dicoms(source_paths []string, dest_path string) int32 {
 	destination_path := dest_path
 
-	// Create archive writer early (before the loop) so the defer covers all
-	// source paths and stays open while concurrent goroutines are writing.
-	var archiveErr error
+	// Archives are written until all source paths are done, workers write into them concurrently.
+	defer archives.CloseAll()
 	if isArchiveFile(dest_path) {
-		archiveWriterInstance, archiveErr = createArchiveWriter(dest_path)
-		if archiveErr != nil {
-			exitGracefully(archiveErr)
+		// create the output archive now, it exists even if no file is written to it
+		if info, err := os.Stat(filepath.Dir(output)); err != nil || !info.IsDir() {
+			exitGracefully(fmt.Errorf("could not create output archive %s, the folder %s does not exist", dest_path, filepath.Dir(output)))
 		}
-		defer func() {
-			if archiveWriterInstance != nil {
-				archiveWriterInstance.Close()
-			}
-		}()
+		if err := archives.Create(output); err != nil {
+			exitGracefully(fmt.Errorf("could not create output archive %s", dest_path))
+		}
 	} else if _, err := os.Stat(destination_path); os.IsNotExist(err) {
 		err := os.Mkdir(destination_path, 0755)
 		if err != nil {
@@ -1535,14 +1309,19 @@ func main() {
 
 		fmt.Fprintf(os.Stderr, "\n\033[1mARCHIVE SUPPORT\033[0m\n\tInput and output paths ending with a recognized archive extension\n")
 		fmt.Fprintf(os.Stderr, "\tare handled automatically. Supported formats:\n\n")
-		fmt.Fprintf(os.Stderr, "\t.zip       ZIP archive\n")
-		fmt.Fprintf(os.Stderr, "\t.tar       Plain tar archive\n")
+		fmt.Fprintf(os.Stderr, "\t.zip               ZIP archive, files are stored without compression\n")
+		fmt.Fprintf(os.Stderr, "\t.tar               Plain tar archive\n")
 		fmt.Fprintf(os.Stderr, "\t.tar.gz or .tgz    Gzip-compressed tar archive\n")
-		fmt.Fprintf(os.Stderr, "\t.tar.bz2 or .tbz2  Bzip2-compressed tar archive\n\n")
+		fmt.Fprintf(os.Stderr, "\t.tar.bz2 or .tbz2  Bzip2-compressed tar archive, input only. Output is written as .tar\n\n")
 		fmt.Fprintf(os.Stderr, "\tExamples:\n")
 		fmt.Fprintf(os.Stderr, "\t\tsdcm input.zip output_folder\n")
 		fmt.Fprintf(os.Stderr, "\t\tsdcm input_folder output.zip\n")
 		fmt.Fprintf(os.Stderr, "\t\tsdcm input.zip output.tar.gz\n")
+		fmt.Fprintf(os.Stderr, "\n\tA folder of the -folder path that ends with an archive extension is written as an archive file.\n")
+		fmt.Fprintf(os.Stderr, "\tThe folders and file after it are stored inside that archive. The file name itself is never an\n")
+		fmt.Fprintf(os.Stderr, "\tarchive, and only one folder may be an archive. Files inside an archive are always copied.\n")
+		fmt.Fprintf(os.Stderr, "\n\tExample (one zip file per study):\n")
+		fmt.Fprintf(os.Stderr, "\t\tsdcm -folder \"ProjectX/sub-{PatientID}/ses-{StudyDate}.zip/{SeriesNumber}_{SeriesDescription}/{Modality}_{counter}.dcm\" (input folder) (output folder)\n")
 		fmt.Fprintf(os.Stderr, "\n")
 
 		fmt.Fprintf(os.Stderr, "\n\033[1mOPTIONS\033[0m\n")
@@ -1634,6 +1413,19 @@ func main() {
 		dicomTags = append(dicomTags, tu)
 	}
 
+	// a folder of the template that ends with an archive extension becomes an archive file
+	var archiveFolder string
+	var archiveErr error
+	archiveLevel, archiveFolder, archiveErr = findArchiveFolder(outputFolderFlag, dicomTags) // archiveLevel is global
+	if archiveErr != nil {
+		exitGracefully(archiveErr)
+	}
+	if archiveLevel >= 0 {
+		if tarName, changed := withoutBzip2(archiveFolder); changed {
+			fmt.Fprintf(os.Stderr, "Warning: bzip2 output is not supported, writing the archive folder \"%s\" as \"%s\" instead\n", archiveFolder, tarName)
+		}
+	}
+
 	if debugFlag {
 		quietFlag = false
 	}
@@ -1712,14 +1504,20 @@ func main() {
 		}
 		input = append(input, in)
 	}
+	// Go cannot write bzip2, a .tar.bz2 output archive is written as an uncompressed .tar
+	outputArg := pos_args[len(pos_args)-1]
+	if tarName, changed := withoutBzip2(outputArg); changed {
+		fmt.Fprintf(os.Stderr, "Warning: bzip2 output is not supported, writing %s instead\n", tarName)
+		outputArg = tarName
+	}
 	// output is a global variable
-	output, _ = filepath.Abs(pos_args[len(pos_args)-1])
+	output, _ = filepath.Abs(outputArg)
 
 	// we will error out of the output path already exists and is not empty
 	if _, err := os.Stat(output); err == nil {
 		isEmpty, _ := IsEmpty(output)
 		if !isEmpty && !braveFlag {
-			exitGracefully(fmt.Errorf("output path %s already exists, cowardly refusing to continue. Clear its contents, specify a new directory, or be -brave", pos_args[len(pos_args)-1]))
+			exitGracefully(fmt.Errorf("output path %s already exists, cowardly refusing to continue. Clear its contents, specify a new directory, or be -brave", outputArg))
 		}
 	}
 
@@ -1745,12 +1543,21 @@ func main() {
 			fmt.Fprintf(os.Stderr, "Warning: method \"link\" is not supported when writing to an archive. Reverting to \"copy\"\n")
 			methodFlag = "copy"
 		}
+		if archiveLevel >= 0 {
+			exitGracefully(fmt.Errorf("the -folder/-format path contains the archive folder \"%s\", this is not allowed when the output is an archive (%s)", archiveFolder, outputArg))
+		}
+	}
+	if archiveLevel >= 0 && methodFlag == "link" {
+		// every file goes into an archive, links cannot be stored in an archive
+		fmt.Fprintf(os.Stderr, "Warning: method \"link\" is not supported for files inside the archive folder \"%s\". Reverting to \"copy\"\n", archiveFolder)
+		methodFlag = "copy"
 	}
 
 	// check num_workers
 	if num_workers < 1 {
 		num_workers = 1
 	}
+	archives = newArchiveRegistry(maxOpenArchives(num_workers))
 
 	if liveMode {
 		fmt.Printf("Parse %v ...\n", input)
@@ -1775,7 +1582,7 @@ func main() {
 	}
 
 	// all the work is done here
-	numFiles := sort_dicoms(input, pos_args[len(pos_args)-1])
+	numFiles := sort_dicoms(input, outputArg)
 
 	if statsEnabled {
 		close(fileStatsChan) // no more statistics, wait for the collector

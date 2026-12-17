@@ -701,7 +701,7 @@ func legendMark(i int, color string) string {
 }
 
 var modalityColors = map[string]string{
-	"CT": "36", "MR": "34", "PT": "35", "NM": "95", "US": "32", "XA": "33", "RF": "33",
+	"CT": "36", "MR": "94", "PT": "35", "NM": "95", "US": "32", "XA": "33", "RF": "33",
 	"CR": "37", "DX": "37", "MG": "96", "OT": "90", "SR": "90", "PR": "90", "KO": "90",
 	"SEG": "93", "RTSTRUCT": "91", "RTPLAN": "91", "RTDOSE": "91", "RTIMAGE": "91", "REG": "90",
 }
@@ -1343,7 +1343,7 @@ func newTagColumnData(s *scanStats) tagColumnData {
 	})
 	var trial []tagChartRow
 	for _, e := range elements {
-		r := tagChartRow{name: trialTagName(e), count: s.trialSeries[e], color: "34"}
+		r := tagChartRow{name: trialTagName(e), count: s.trialSeries[e], color: "94"}
 		switch n := len(s.trialValues[e]); {
 		case s.trialSequence[e]:
 			r.note = "sequence"
